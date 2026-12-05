@@ -64,22 +64,26 @@ ok(S({"update_latest": "garbage"}, NOW)["kind"] == "current", "garbage from the 
 # a newer version: quiet while the updater has had no time, a notice once it clearly failed
 new = {"update_latest": "0.5.8", "update_seen": f"0.5.8|{int(NOW - 1 * H)}"}
 ok(S(new, NOW)["kind"] == "pending", "one hour behind: the updater may still be on its way")
-new["update_seen"] = f"0.5.8|{int(NOW - 4 * H)}"
+new["update_seen"] = f"0.5.8|{int(NOW - 23 * H)}"
+ok(S(new, NOW)["kind"] == "pending", "23 hours behind: daily polling has not yet stalled")
+new["update_seen"] = f"0.5.8|{int(NOW - 24 * H)}"
+ok(S(new, NOW)["kind"] == "stalled", "24 hours behind: update is stalled")
+new["update_seen"] = f"0.5.8|{int(NOW - 25 * H)}"
 st = S(new, NOW)
-ok(st["kind"] == "stalled" and st["hours"] == 4 and st["latest"] == "0.5.8", "four hours behind: stalled")
+ok(st["kind"] == "stalled" and st["hours"] == 25 and st["latest"] == "0.5.8", "25 hours behind: stalled")
 new["update_seen"] = f"0.5.8|{int(NOW - 50 * H)}"
 ok(S(new, NOW)["hours"] == 50, "hours keep counting")
 
 # skipping versions: the clock starts again for each newer version learned of
 ok(S({"update_latest": "0.8.0", "update_seen": f"0.5.8|{int(NOW - 90 * H)}"}, NOW)["kind"] == "pending",
    "a still newer version restarts the clock")
-ok(S({"update_latest": "0.8.0", "update_seen": f"0.8.0|{int(NOW - 5 * H)}"}, NOW)["kind"] == "stalled",
+ok(S({"update_latest": "0.8.0", "update_seen": f"0.8.0|{int(NOW - 25 * H)}"}, NOW)["kind"] == "stalled",
    "…and stalls again if that one is not installed either")
 ok(S({"update_latest": "0.5.8", "update_seen": "0.5.8|not-a-number"}, NOW)["kind"] == "pending",
    "a damaged timestamp is not a crash")
 
 # hidden for this version only
-stalled = {"update_latest": "0.5.8", "update_seen": f"0.5.8|{int(NOW - 9 * H)}"}
+stalled = {"update_latest": "0.5.8", "update_seen": f"0.5.8|{int(NOW - 29 * H)}"}
 ok(S(dict(stalled, update_dismissed="0.5.8"), NOW)["kind"] == "dismissed", "hidden")
 ok(S(dict(stalled, update_dismissed="0.5.7"), NOW)["kind"] == "stalled", "hiding an older version does not hide this one")
 

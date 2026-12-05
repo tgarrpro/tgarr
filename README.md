@@ -118,6 +118,8 @@ To download with BitTorrent is to join a swarm: every other peer sees your IP ad
 
 When it is done, tgarr opens at `http://localhost:8765`. No account of any kind is needed to begin. The files are short scripts you can read before running; Windows and macOS warn about any downloaded script that is not signed by a company ("Run anyway" / right-click → Open). What each does, its settings, and how to remove it again: [docs/install/desktop.md](docs/install/desktop.md). On the television and on a phone's home screen: [docs/install/tv.md](docs/install/tv.md).
 
+For maintainers: [release steps](docs/release.md), including Windows and macOS installer assets.
+
 **By hand, or on a NAS:**
 
 > Requires Docker + docker compose v2. Runs on any platform that runs Docker — Synology, CasaOS, Unraid, TrueNAS, QNAP, Portainer, plain Linux, etc.

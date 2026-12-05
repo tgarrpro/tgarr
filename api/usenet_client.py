@@ -10,6 +10,8 @@ import hashlib
 import json
 import urllib.parse
 import urllib.request
+import urllib.error
+import central_response
 
 # two-part public suffixes common among news providers; anything else: the last two labels
 _TWO_PART = ("co.uk", "com.au", "co.nz", "co.za", "com.br")
@@ -32,14 +34,69 @@ def provider_key(host: str) -> str:
 
 def _call(base: str, path: str, body=None, query=None, timeout: int = 60) -> dict:
     url = base.rstrip("/") + path + ("?" + urllib.parse.urlencode(query) if query else "")
-    headers = {"User-Agent": "tgarr/usenet-index", "Accept": "application/json"}
+    headers = {"User-Agent": "tgarr/usenet-index", "Accept": "application/json", "Accept-Encoding": "gzip"}
     data = None
     if body is not None:
         data = gzip.compress(json.dumps(body, separators=(",", ":")).encode())
         headers.update({"Content-Type": "application/json", "Content-Encoding": "gzip"})
     req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+        result = central_response.read_json(r)
+    if not isinstance(result,dict):
+        raise ValueError("invalid registry response")
+    return result
+
+
+def capabilities(base: str):
+    request=urllib.request.Request(base.rstrip('/')+'/api/v1/usenet/capabilities',headers={
+        'User-Agent':'tgarr/usenet-index','Accept':'application/json','Accept-Encoding':'gzip'})
+    try:
+        with urllib.request.urlopen(request,timeout=15) as response:
+            data,wire=central_response.read_json(response,max_wire=64*1024,max_body=64*1024,return_wire=True)
+    except urllib.error.HTTPError as error:
+        try:
+            if error.code!=404:raise
+            body=error.read(64*1024+1)
+            if len(body)>64*1024:raise ValueError('capability response too large')
+            return False,len(body)
+        finally:error.close()
+    if not isinstance(data,dict):raise ValueError('invalid capability response')
+    return data.get('durable_reports') is True,wire
+
+
+def pack_json(body: dict) -> bytes:
+    return gzip.compress(json.dumps(body,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode('ascii'),mtime=0)
+
+
+class RetryableStatus(Exception):
+    def __init__(self,status,retry_after):
+        self.status=status;self.retry_after=retry_after
+        super().__init__('registry temporarily unavailable')
+
+
+def _retry_after(value):
+    try:seconds=int(value)
+    except (TypeError,ValueError,OverflowError):seconds=3600
+    return max(1,min(86400,seconds))
+
+
+def post_wire(base: str,path: str,wire: bytes,timeout: int=180) -> dict:
+    if not isinstance(wire,bytes) or not 0<len(wire)<=64*1024:
+        raise ValueError('invalid compressed report')
+    request=urllib.request.Request(base.rstrip('/')+path,data=wire,method='POST',headers={
+        'User-Agent':'tgarr/usenet-index','Accept':'application/json','Accept-Encoding':'gzip',
+        'Content-Type':'application/json','Content-Encoding':'gzip'})
+    try:
+        with urllib.request.urlopen(request,timeout=timeout) as response:
+            result=central_response.read_json(response)
+    except urllib.error.HTTPError as error:
+        try:
+            if error.code in (429,503):raise RetryableStatus(error.code,_retry_after((error.headers or {}).get('Retry-After'))) from None
+            raise
+        finally:error.close()
+    if not isinstance(result,dict) or result.get('status')!='ok':
+        raise RuntimeError('registry did not acknowledge the report')
+    return result
 
 
 def lease(base: str, instance_uuid: str, version: str, host: str, oldest=None, budget_articles: int = 0, groups=None) -> list:

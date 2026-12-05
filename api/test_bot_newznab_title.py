@@ -1,0 +1,21 @@
+import ast,html,re,unittest,os
+from pathlib import Path
+source_path=Path(os.environ.get('TGARR_TEST_API_MAIN','api_main.py'))
+if not source_path.exists() and 'TGARR_TEST_API_MAIN' not in os.environ:source_path=Path('main.py')
+source=source_path.read_text(encoding='utf8')
+nodes=[n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name in ('_bot_item_xml','_bot_offered_title')]
+module=ast.Module(body=nodes,type_ignores=[]);ns={'html':html,'re':re,'_rewrite_release_title_sync':lambda r:r['name'],'_category_id':lambda r:5000}
+exec(compile(module,'api_main.py','exec'),ns)
+class Tests(unittest.TestCase):
+ def row(self):return {'guid':'test','name':'\u4e09\u56fd\u6f14\u4e49 7 \u7535\u89c6\u5267','category':'tv','season':1,'episode':7,'size_bytes':3,'posted_at':None}
+ def test_explicit_tv_gets_sonarr_readable_episode(self):
+  xml=ns['_bot_item_xml'](self.row(),'http://local','key')
+  self.assertIn('S01E07',xml);self.assertIn('name="season" value="1"',xml);self.assertIn('name="episode" value="7"',xml)
+ def test_mismatch_is_not_rewritten(self):
+  r=self.row();r['episode']=8
+  self.assertNotIn('S01E08',ns['_bot_item_xml'](r,'http://local','key'))
+ def test_existing_alias_is_preserved(self):
+  old=ns['_rewrite_release_title_sync'];ns['_rewrite_release_title_sync']=lambda r:'Alias.S01E07'
+  try:self.assertIn('Alias.S01E07',ns['_bot_item_xml'](self.row(),'http://local','key'))
+  finally:ns['_rewrite_release_title_sync']=old
+if __name__=='__main__':unittest.main()

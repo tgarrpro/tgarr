@@ -15,6 +15,18 @@ concern you again.
 If an installer goes wrong for you - the macOS one above all - what it printed is what we need:
 [open an issue](https://github.com/tgarrpro/tgarr/issues).
 
+## What the Windows and macOS downloads contain
+
+These are small launchers, not compiled Windows or macOS applications. The Windows
+`install-tgarr.cmd` starts the PowerShell installer; the macOS
+`install-tgarr-macos.zip` contains `install-tgarr.command`. They install the same tgarr
+Docker services used on Linux, inside WSL2 or Colima. The current desktop download links
+always point at the latest GitHub Release. A formal release carries these launchers forward
+automatically; the release workflow checks that each public download link works.
+
+The macOS installer has not yet been verified on a real Mac. See the maintainer release
+steps in [the release guide](../release.md).
+
 ## Linux
 
 ```bash

@@ -76,6 +76,8 @@ services:
       MEILI_URL: http://meili:7700
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
       TG_DOWNLOAD_ROOT: /downloads/tgarr
+      TGARR_ARR_GID: ${TGARR_ARR_GID:-1000}
+      TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES: ${TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES:-262144}
     volumes:
       - ./_data/session:/app/session
       - ${TGARR_DOWNLOADS:-./_data/downloads}:/downloads
@@ -150,7 +152,8 @@ services:
       DOCKER_API_VERSION: "${TGARR_DOCKER_API:-1.40}"
       WATCHTOWER_LABEL_ENABLE: "true"
       WATCHTOWER_CLEANUP: "true"
-      WATCHTOWER_POLL_INTERVAL: "${TGARR_AUTOUPDATE_INTERVAL:-1800}"
+      # Check the image registry twice a day by default; manual checks remain available.
+      WATCHTOWER_POLL_INTERVAL: "${TGARR_AUTOUPDATE_INTERVAL:-43200}"
       WATCHTOWER_INCLUDE_RESTARTING: "true"
       # it can also be told to look now (Settings -> Updating tgarr). Its port is not
       # published: only tgarr's own containers reach it. The token it wants is not a

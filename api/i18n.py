@@ -31,6 +31,24 @@ _AT = {c: i - 1 for i, c in enumerate(CODES)}       # place in a tuple of T (Eng
 
 # English: (zh-Hans, zh-Hant, es, fr, de, pt, ru, ja, ko, he, ar)
 T = {
+    "Searching public bot sources": ("搜索机器人公开来源", "搜尋機器人公開來源"),
+    "Telegram message searches used for local bot indexing": ("本地机器人索引使用的 Telegram 消息搜索", "本地機器人索引使用的 Telegram 訊息搜尋"),
+    "Searching resource bots": ("搜索资源机器人", "搜尋資源機器人"),
+    "account-authorized title queries sent to bots": ("当前账号授权发送给机器人的片名查询", "目前帳號授權傳送給機器人的片名查詢"),
+    "Turning bot result pages": ("翻阅机器人结果", "翻閱機器人結果"),
+    "buttons used to read further search results": ("读取更多搜索结果的翻页请求", "讀取更多搜尋結果的翻頁請求"),
+    "Checking bot files": ("验证机器人文件", "驗證機器人檔案"),
+    "opening bot resource links for verification or download": ("为验证或下载打开机器人资源链接", "為驗證或下載開啟機器人資源連結"),
+    "searching public bot sources": ("搜索机器人公开来源", "搜尋機器人公開來源"),
+    "searching resource bots": ("搜索资源机器人", "搜尋資源機器人"),
+    "turning bot result pages": ("翻阅机器人结果", "翻閱機器人結果"),
+    "checking bot files": ("验证机器人文件", "驗證機器人檔案"),
+    "{n} indexed links": ('{n} 条已索引链接','{n} 條已索引連結','{n} enlaces indexados','{n} liens indexés','{n} indizierte Links','{n} links indexados','{n} ссылок в индексе','{n} 件の索引済みリンク','색인된 링크 {n}개','{n} קישורים באינדקס','{n} روابط مفهرسة'),
+    "Bots": ('机器人', '機器人', 'Bots', 'Robots', 'Bots', 'Bots', 'Боты', 'ボット', '봇', 'בוטים', 'الروبوتات'),
+    "Bot indexing": ('机器人索引', '機器人索引', 'Indexación de bots', 'Indexation des robots', 'Bot-Indizierung', 'Indexação de bots', 'Индексация ботов', 'ボットの索引', '봇 색인', 'אינדוקס בוטים', 'فهرسة الروبوتات'),
+    "Indexed links": ('已索引链接', '已索引連結', 'Enlaces indexados', 'Liens indexés', 'Indizierte Links', 'Links indexados', 'Индексированные ссылки', '索引済みリンク', '색인된 링크', 'קישורים שאונדקסו', 'روابط مفهرسة'),
+    "Verified files": ('已验证文件', '已驗證檔案', 'Archivos verificados', 'Fichiers vérifiés', 'Verifizierte Dateien', 'Arquivos verificados', 'Проверенные файлы', '確認済みファイル', '확인된 파일', 'קבצים מאומתים', 'ملفات تم التحقق منها'),
+    "Bot downloads": ('机器人下载', '機器人下載', 'Descargas de bots', 'Téléchargements de robots', 'Bot-Downloads', 'Downloads de bots', 'Загрузки ботов', 'ボットのダウンロード', '봇 다운로드', 'הורדות מבוטים', 'تنزيلات الروبوتات'),
     # ── the Media Center ──
     "Media Center": ("媒体中心", "媒體中心", "Centro multimedia", "Médiathèque", "Mediencenter", "Central de mídia", "Медиацентр", "メディアセンター", "미디어 센터", "מרכז המדיה", "مركز الوسائط"),
     "Watch": ("看", "看", "Ver", "Regarder", "Ansehen", "Assistir", "Смотреть", "見る", "보기", "לצפות", "مشاهدة"),
@@ -155,6 +173,16 @@ def _more_words() -> None:
 
 
 _more_words()
+
+# These bot-status labels currently have Chinese translations. Other
+# languages use the English label until their translations are available.
+for _bot_status in ('Searching public bot sources', 'Telegram message searches used for local bot indexing',
+                    'Searching resource bots', 'account-authorized title queries sent to bots',
+                    'Turning bot result pages', 'buttons used to read further search results',
+                    'Checking bot files', 'opening bot resource links for verification or download',
+                    'searching public bot sources', 'searching resource bots',
+                    'turning bot result pages', 'checking bot files'):
+    T[_bot_status] = T[_bot_status] + (_bot_status,) * 9
 
 
 def norm(code: str) -> str:

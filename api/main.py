@@ -37,6 +37,7 @@ import unpack  # local module: RAR and .chm, through bsdtar and 7-Zip
 import i18n  # local module: the words on the pages, in the languages of those who read them
 import progress  # local module: where somebody stopped, kept per person
 import courses  # local module: courses - lists, the order of lessons, what a lesson done is worth
+import bot_direct_local
 
 # What counts as a book on every shelf, count and export: everything a reader here opens.
 # (This list used to be written out in seven places, each a little different.)
@@ -154,6 +155,14 @@ def _me_id():
     return _ME_ID[1]
 
 
+def _channel_visible(alias: str = "c") -> str:
+    """Hide explicitly removed public channels until followed or joined again."""
+    return (f"({alias}.local_root IS NOT NULL OR (NOT COALESCE({alias}.hidden,FALSE) "
+            f"AND {alias}.dead_at IS NULL AND ({alias}.username IS NULL "
+            f"OR COALESCE({alias}.subscribed,FALSE) OR COALESCE({alias}.is_joined,FALSE) "
+            f"OR ({alias}.unfollowed_at IS NULL AND {alias}.telegram_left_at IS NULL))))")
+
+
 def _pub(alias: str = "c") -> str:
     """SQL to append to a WHERE: public channels only, when nobody is signed in."""
     return "" if _signed_in() else f" AND ({alias}.username IS NOT NULL OR {alias}.local_root IS NOT NULL)"
@@ -162,8 +171,8 @@ def _pub(alias: str = "c") -> str:
 def _pub_m(alias: str = "m") -> str:
     """The same for a query on messages that may not join channels at all (a
     page's count and facet queries reuse its filter without the join)."""
-    return "" if _signed_in() else (
-        f" AND {alias}.channel_id IN (SELECT id FROM channels WHERE username IS NOT NULL OR local_root IS NOT NULL)")
+    public = "" if _signed_in() else " AND (v.username IS NOT NULL OR v.local_root IS NOT NULL)"
+    return (f" AND {alias}.channel_id IN (SELECT v.id FROM channels v WHERE {_channel_visible('v')}" + public + ")")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -423,6 +432,10 @@ def _ct_equal(a: str, b: str) -> bool:
 async def _request_guard(request: Request, call_next):
     path = request.url.path
     _LANG.set(await _lang(request))
+    # The download-client API has its own login and origin protection. *arr
+    # clients do not use tgarr's browser session or Telegram account.
+    if path.startswith('/debrid/api/v2/'):
+        return await call_next(request)
     # a different account than a moment ago: put the other one's private
     # chats into keeping (and take this one's out) before anything is shown
     if db_pool is not None and _me_id() != _PRIVATE_FOR[0]:
@@ -520,7 +533,7 @@ import vision  # local module
 DB_DSN = os.environ["DB_DSN"]
 MEILI_URL = os.environ.get("MEILI_URL", "http://meili:7700")
 MEILI_KEY = os.environ.get("MEILI_MASTER_KEY", "")
-TGARR_VERSION = "0.5.19"
+TGARR_VERSION = "0.5.20"
 
 # /app/session/.revoked marker — written by crawler on AuthKeyUnregistered /
 # SessionRevoked / UserDeactivated, deleted by QR re-login success. While
@@ -574,6 +587,27 @@ ANY_API_KEY_ACCEPTED = True
 
 app = FastAPI(title="tgarr", version=TGARR_VERSION)
 app.middleware("http")(_request_guard)   # defined above, next to its helpers
+
+import bot_catalog
+import bot_release_catalog
+import bot_candidate_catalog
+import bot_arr
+bot_catalog.mount(app, lambda: db_pool, _me_id, lambda: _is_nsfw_enabled(), ADULT_TITLE_RX)
+import debrid_admin
+import debrid_config
+import debrid_downloads
+import debrid_jobs
+import debrid_qbit
+import debrid_runner
+
+_DEBRID_TASK = None
+
+async def _debrid_settings():
+    async with db_pool.acquire() as conn:
+        return await debrid_config.load_all(conn)
+
+app.include_router(debrid_admin.router(lambda: db_pool))
+app.include_router(debrid_qbit.router(lambda: db_pool, _debrid_settings, '/downloads'))
 
 
 async def _safe_headers(request: Request, call_next):
@@ -640,7 +674,7 @@ async def _ebook_queue_restore() -> None:
 
 @app.on_event("startup")
 async def _startup():
-    global db_pool
+    global db_pool, _DEBRID_TASK
     # The database may still be starting: wait for it instead of crash-looping.
     for _i in range(60):
         try:
@@ -677,6 +711,17 @@ async def _startup():
                 "schema migration lock conflict (%s) — retry %d/5",
                 type(e).__name__, _attempt)
             await asyncio.sleep(2 * _attempt)
+    async with db_pool.acquire() as conn:
+        await bot_catalog.ensure_schema(conn)
+        import bot_media_api
+        await bot_media_api.ensure_schema(conn)
+        import bot_target_queue
+        await bot_target_queue.ensure_schema(conn)
+        await debrid_jobs.ensure_schema(conn)
+        import usenet_outbox
+        import central_download_budget
+        await usenet_outbox.ensure_schema(conn)
+        await central_download_budget.ensure_schema(conn)
     # Tell the crawler the schema is in place (it waits for this before it
     # touches the tables - on a first start the two come up together).
     async with db_pool.acquire() as conn:
@@ -715,6 +760,7 @@ async def _startup():
     asyncio.create_task(_archive_arr_worker())
     asyncio.create_task(_update_check_worker())
     asyncio.create_task(_packs_heal())
+    _DEBRID_TASK = asyncio.create_task(debrid_runner.run(db_pool, '/downloads'))
 
 
 async def _migrate_schema():
@@ -751,6 +797,7 @@ async def _migrate_schema():
             ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience TEXT;
             ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience_manual BOOLEAN NOT NULL DEFAULT FALSE;
             ALTER TABLE channels ADD COLUMN IF NOT EXISTS subscribed BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE channels ADD COLUMN IF NOT EXISTS telegram_left_at TIMESTAMPTZ;
             ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_polled_at TIMESTAMPTZ;
             ALTER TABLE channels ADD COLUMN IF NOT EXISTS subscribe_error TEXT;
             CREATE INDEX IF NOT EXISTS idx_channels_subscribed ON channels (subscribed, last_polled_at) WHERE subscribed;
@@ -778,6 +825,7 @@ async def _migrate_schema():
             ALTER TABLE discovered ADD COLUMN IF NOT EXISTS book_files INTEGER;
             ALTER TABLE discovered ADD COLUMN IF NOT EXISTS audio_files INTEGER;
             ALTER TABLE discovered ADD COLUMN IF NOT EXISTS last_file_at TIMESTAMPTZ;
+            ALTER TABLE discovered ADD COLUMN IF NOT EXISTS registry_available BOOLEAN NOT NULL DEFAULT TRUE;
             ALTER TABLE messages ADD COLUMN IF NOT EXISTS local_path TEXT;
             ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_title TEXT;
             ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_performer TEXT;
@@ -1451,6 +1499,12 @@ async def _metadata_worker():
 
 @app.on_event("shutdown")
 async def _shutdown():
+    if _DEBRID_TASK:
+        _DEBRID_TASK.cancel()
+        try:
+            await _DEBRID_TASK
+        except asyncio.CancelledError:
+            pass
     if db_pool:
         await db_pool.close()
 
@@ -2105,18 +2159,24 @@ async def _cache_sweep(clear_all: bool = False) -> tuple:
     import time as _time
     ttl_days, max_gb = await _cache_settings()
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
+        rows = list(await conn.fetch(
             """SELECT local_path, max(local_accessed_at) AS used, max(file_size) AS want,
                       bool_or(EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id = messages.id)) AS fav
                FROM messages
                WHERE local_path IS NOT NULL AND left(local_path, 2) <> '__'
-               GROUP BY local_path""")
+               GROUP BY local_path"""))
+        rows += list(await conn.fetch('''SELECT local_path,local_accessed_at AS used,file_size AS want,false AS fav
+            FROM bot_media_requests WHERE download_state='ready' AND local_path IS NOT NULL'''))
     now = _time.time()
     items, lost, partial = [], [], []
     for r in rows:
         lp = r["local_path"]
-        if not lp.startswith(_CACHE_PREFIXES + _FETCHED_PREFIXES) or ".." in lp:
+        is_bot = lp.startswith('.tgarr-bot-')
+        if (not lp.startswith(_CACHE_PREFIXES + _FETCHED_PREFIXES) and not is_bot) or ".." in lp:
             continue
+        if is_bot:
+            import bot_media_api
+            if not bot_media_api._managed_file('/downloads',lp): continue
         st = await asyncio.to_thread(_cache_stat, lp)
         if st is None:
             lost.append(lp)                 # the file is gone: forget the path
@@ -2163,6 +2223,9 @@ async def _cache_sweep(clear_all: bool = False) -> tuple:
     freed = 0
     for used, size, lp in doomed:
         await asyncio.to_thread(_cache_unlink, lp)
+        if lp.startswith('.tgarr-bot-'):
+            try: os.rmdir(os.path.dirname(os.path.join('/downloads',lp)))
+            except OSError: pass
         freed += size
     gone = [x[2] for x in doomed] + lost
     fetched = [x for x in gone if x.startswith(_FETCHED_PREFIXES)]
@@ -2172,6 +2235,7 @@ async def _cache_sweep(clear_all: bool = False) -> tuple:
             await conn.execute(
                 "UPDATE messages SET local_path = NULL, local_accessed_at = NULL "
                 "WHERE local_path = ANY($1::text[])", gone)
+            await conn.execute("UPDATE bot_media_requests SET local_path=NULL,local_accessed_at=NULL,download_state=NULL WHERE local_path=ANY($1::text[]) AND download_state='ready'",gone)
     if fetched:
         await _fetched_forget(fetched)
     n_orphan, freed_orphan = await _cache_orphan_sweep(180 if clear_all else 3600)
@@ -2280,12 +2344,15 @@ async def _cache_gc_worker():
 async def _cache_usage() -> list:
     async with db_pool.acquire() as conn:
         return await conn.fetch(
-            """SELECT split_part(local_path, '/', 1) AS kind, count(*) AS n,
+            """SELECT CASE WHEN local_path LIKE '.tgarr-bot-%/media' THEN 'video'
+                           ELSE split_part(local_path, '/', 1) END AS kind, count(*) AS n,
                       COALESCE(sum(sz), 0) AS bytes
                FROM (SELECT local_path, max(file_size) AS sz FROM messages
                      WHERE local_path IS NOT NULL AND left(local_path, 2) <> '__'
-                     GROUP BY local_path) x
-               WHERE split_part(local_path, '/', 1) IN ('video', 'audio', 'library')
+                     GROUP BY local_path
+                     UNION ALL SELECT local_path,max(file_size) AS sz FROM bot_media_requests
+                     WHERE download_state='ready' AND local_path IS NOT NULL GROUP BY local_path) x
+               WHERE split_part(local_path, '/', 1) IN ('video', 'audio', 'library') OR local_path LIKE '.tgarr-bot-%/media'
                GROUP BY 1 ORDER BY 3 DESC""")
 
 
@@ -2297,17 +2364,16 @@ async def _cache_usage() -> list:
 # 0.5.6 itself on a current Docker engine) simply stayed where they were, and
 # their owners had no way to know.
 #
-# Every ~6 hours the registry is asked which version is current (one small
+# At most once per day the registry is asked which version is current (one small
 # GET that sends nothing about this install; the answer is cached by the CDN).
-# A newer version alone is not news - the updater installs it within the
-# hour. It becomes a notice on the Dashboard when this install is STILL
-# behind several hours after it first learned of the version: then the
+# A newer version alone is not news: the updater checks periodically.
+# Show a notice only after it has had time to run: then the
 # updater is not doing its job, and the notice says what to run.
 # Off with TGARR_UPDATE_CHECK=false.
 # ═════════════════════════════════════════════════
 UPDATE_CHECK_ENABLED = os.environ.get("TGARR_UPDATE_CHECK", "true").lower() != "false"
 UPDATE_REGISTRY_URL = os.environ.get("TGARR_REGISTRY_URL", "https://tgarr.me").rstrip("/")
-UPDATE_STALLED_AFTER_S = 4 * 3600
+UPDATE_STALLED_AFTER_S = 24 * 3600
 UPDATE_HELP_URL = "https://github.com/tgarrpro/tgarr/blob/main/docs/install/upgrade.md"
 _PINNED_TAG = os.environ.get("TGARR_PINNED_TAG", "").strip()
 _VERSION_RX = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
@@ -2346,18 +2412,34 @@ async def _update_note(latest: str, now: float) -> None:
 
 async def _update_check_worker():
     import random
+    import version_poll
     if not UPDATE_CHECK_ENABLED:
         return
     await asyncio.sleep(random.uniform(45, 300))
     while True:
         try:
+            # The last successful check survives container restarts.
+            async with db_pool.acquire() as conn:
+                last = await conn.fetchval("SELECT value FROM config WHERE key='update_checked_at'")
+                attempt = await conn.fetchval("SELECT value FROM config WHERE key='update_attempted_at'")
+            now = time.time()
+            remaining = max(version_poll.due_in(last, now), version_poll.retry_in(attempt, now))
+            if remaining:
+                await asyncio.sleep(remaining + random.uniform(0, 3600))
+                continue
+            # Charge a failed or interrupted attempt too, so repeated restarts
+            # cannot make this installation hammer the version endpoint.
+            async with db_pool.acquire() as conn:
+                await conn.execute("""INSERT INTO config(key,value) VALUES('update_attempted_at',$1)
+                    ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()""", str(int(now)))
             latest = await asyncio.to_thread(_update_fetch)
-            if latest:
-                await _update_note(latest, time.time())
+            if not latest:
+                raise ValueError("invalid version response")
+            await _update_note(latest, time.time())
+            await asyncio.sleep(version_poll.INTERVAL + random.uniform(0, 3600))
         except Exception as e:
             log.info("[update] could not ask %s which version is current: %s", UPDATE_REGISTRY_URL, e)
-        # 6 h, spread out so installs do not all ask at once
-        await asyncio.sleep(21600 + random.uniform(0, 3600))
+            await asyncio.sleep(version_poll.RETRY + random.uniform(0, 600))
 
 
 def _update_state(rows: dict, now: float) -> dict:
@@ -2435,7 +2517,7 @@ _UPDATE_ASK = {"task": None, "at": 0.0}
 
 @app.post("/api/update/check")
 async def update_check_now():
-    """Ask tgarr.me which version is current, now (it is asked every six hours anyway)."""
+    """Ask tgarr.me which version is current now; background checks run daily."""
     try:
         latest = await asyncio.to_thread(_update_fetch)
     except Exception as e:
@@ -2479,7 +2561,7 @@ async def page_settings_update():
 <button class="btn ghost" id="upChk" onclick="upCheck()">[[@Check for a new version]]</button></div>
 <div class="up-msg" id="upMsg"></div></div>
 <div class="up-box"><h3>[[@How tgarr is kept current]]</h3>
-<p>[[@A small updater runs beside tgarr and looks every half hour whether a newer version was released; when there is one it fetches it and restarts tgarr - your data is not touched.]]
+<p>[[@The updater periodically checks for new versions, downloads them and restarts tgarr. Your data is kept.]]
 __UPNOW__ [[@If the updater is not running, or this install was set up from an older docker-compose.yml, the message above says what to type instead.]]</p></div>
 <script>
 const esc = t => String(t).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"})[c]);
@@ -2897,8 +2979,9 @@ async def _player_saved(q=None, kind=None, sort="recent", fav=0, limit=50, offse
         where.append(_SAVED_KINDS[kind])
     if fav:
         where.append("EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id = m.id)")
-    if _pub_m("m"):
-        where.append(_pub_m("m")[5:])           # signed out: public channels only
+    saved_public = "" if _signed_in() else " AND m.channel_id IN (SELECT id FROM channels WHERE username IS NOT NULL OR local_root IS NOT NULL)"
+    if saved_public:
+        where.append(saved_public[5:])
     wsql = " AND ".join(where)
     order = _SAVED_SORTS.get(sort, _SAVED_SORTS["recent"])
     async with db_pool.acquire() as conn:
@@ -2909,7 +2992,7 @@ async def _player_saved(q=None, kind=None, sort="recent", fav=0, limit=50, offse
             f"""SELECT split_part(local_path, '/', 1) AS k, count(*) AS n
                FROM messages WHERE local_path IS NOT NULL AND left(local_path, 2) <> '__'
                  AND split_part(local_path, '/', 1) IN ('video', 'audio', 'library')
-                 {_pub_m("messages")}
+                 {saved_public.replace("m.channel_id", "messages.channel_id")}
                GROUP BY 1""")
         rows = await conn.fetch(
             f"""SELECT m.id, m.file_name, m.file_size, m.media_type, m.local_path,
@@ -7509,12 +7592,17 @@ async def api_grab(guid: str):
         return JSONResponse(
             {"status": "error", "message": "not signed in — visit /login to authenticate"},
             status_code=401)
+    bot=await _bot_lookup(guid,await _is_nsfw_enabled())
+    if bot:
+        async with db_pool.acquire() as conn:
+            queued=await bot_arr.enqueue(conn,_me_id(),bot['id'],guid,'movies' if bot['category']=='movie' else 'tv',
+                                         allow_unresolved=bool(bot.get('candidate',False)))
+        if queued: return {"status":"queued","name":bot['name']}
     async with db_pool.acquire() as conn:
         rel = await conn.fetchrow(
             "SELECT id, name FROM releases WHERE guid = $1", guid)
         if not rel:
-            return JSONResponse({"status": "error", "message": "release not found"},
-                              status_code=404)
+            return JSONResponse({"status": "error", "message": "release not found"},status_code=404)
         # Don't double-queue
         existing = await conn.fetchval(
             """SELECT status FROM downloads
@@ -8713,7 +8801,8 @@ async def _usenet_system_html() -> str:
                      f'<b>{html.escape(str(last.get("grp")))}</b> ({html.escape(str(last.get("mode")))}) · '
                      + _t("{n} headers in {s} s, {mb} MB", n=f'{int(st.get("headers") or 0):,}', s=f'{int(st.get("seconds") or 0):,}',
                           mb=f'{(st.get("bytes") or 0) / 1e6:.1f}')
-                     + ' · ' + _t("{n} cards found, {m} taken by tgarr.me", n=f'{int(last.get("cards") or 0):,}', m=f'{int(last.get("accepted") or 0):,}')
+                     + ' · ' + (_t("{n} cards found, {m} taken by tgarr.me", n=f'{int(last.get("cards") or 0):,}', m=f'{int(last.get("accepted") or 0):,}')
+                                  if last.get("accepted") is not None else _t("Cards kept here") + ': ' + f'{int(last.get("kept") or 0):,}')
                      + (' · ' + _t("{n} stretches unread", n=f'{int(st["unread"]):,}') if st.get("unread") else "")
                      + f' · {_ago(_dt.datetime.fromtimestamp(last["at"], _dt.timezone.utc))}'))
     rows.append((_t("Cards kept here"),
@@ -8732,6 +8821,46 @@ async def _usenet_system_html() -> str:
 async def page_system():
     if not login.session_exists():
         return RedirectResponse("/login")
+    bot_summary = ""
+    account = _me_id()
+    if account:
+        async with db_pool.acquire() as conn:
+            stats = await conn.fetchrow(f'''SELECT
+                (SELECT count(*) FROM bot_account_dialogs WHERE account_id=$1) AS bots,
+                (SELECT count(*) FROM bot_index_resources x JOIN bot_index_subscriptions s
+                    ON s.bot_id=x.bot_id AND s.account_id=$1 JOIN bot_index_bots b ON b.bot_id=x.bot_id
+                    WHERE x.health<>'dead' AND b.verified AND b.health='live' AND EXISTS (
+                        SELECT 1 FROM bot_index_origins o JOIN bot_index_public_sources p
+                          ON p.bot_id=o.bot_id AND p.chat_id=o.chat_id AND p.sender_id=o.sender_id
+                        WHERE o.bot_id=x.bot_id AND o.start_payload=x.start_payload))
+                + (SELECT count(*) FROM bot_direct_candidates dc
+                    JOIN bot_direct_permissions dp ON dp.account_id=dc.account_id AND dp.bot_id=dc.bot_id
+                      AND dp.enabled AND dp.adapter='sotv-v1'
+                    JOIN bot_index_subscriptions sub ON sub.account_id=dc.account_id AND sub.bot_id=dc.bot_id
+                    JOIN bot_index_bots b ON b.bot_id=dc.bot_id AND b.verified AND b.health='live'
+                    WHERE dc.account_id=$1 AND NOT EXISTS(SELECT 1 FROM bot_index_resources dead
+                      WHERE dead.bot_id=dc.bot_id AND dead.start_payload=dc.start_payload AND dead.health='dead')
+                      AND NOT EXISTS(SELECT 1 FROM bot_index_resources x JOIN bot_index_origins o
+                      ON o.bot_id=x.bot_id AND o.start_payload=x.start_payload JOIN bot_index_public_sources ps
+                      ON ps.bot_id=o.bot_id AND ps.chat_id=o.chat_id AND ps.sender_id=o.sender_id
+                      WHERE x.bot_id=dc.bot_id AND x.start_payload=dc.start_payload AND x.health<>'dead')) AS links,
+                (SELECT count(*) FROM bot_media_requests r JOIN bot_index_bots b ON b.bot_id=r.bot_id
+                    JOIN bot_index_subscriptions s ON s.bot_id=r.bot_id AND s.account_id=r.account_id
+                    WHERE r.account_id=$1 AND r.state='ready' AND r.file_unique_id IS NOT NULL
+                    AND r.media_verified_at>now()-interval '45 days' AND b.verified AND b.health='live'
+                    AND b.health_generation=r.verified_bot_generation AND (EXISTS (
+                        SELECT 1 FROM bot_index_resources x JOIN bot_index_origins o
+                          ON o.bot_id=x.bot_id AND o.start_payload=x.start_payload
+                        JOIN bot_index_public_sources p ON p.bot_id=o.bot_id AND p.chat_id=o.chat_id AND p.sender_id=o.sender_id
+                        WHERE x.bot_id=r.bot_id AND x.start_payload=r.start_payload AND x.health<>'dead'
+                          AND o.chat_id=r.verified_chat_id AND o.sender_id=r.verified_sender_id
+                          AND o.message_id=r.verified_message_id AND p.source_generation=r.verified_source_generation)
+                          OR {bot_direct_local.eligible_sql('r')})) AS verified,
+                (SELECT count(*) FROM bot_media_requests WHERE account_id=$1 AND state IN ('pending','running')) AS pending,
+                (SELECT count(*) FROM bot_media_requests WHERE account_id=$1 AND download_state IN ('pending','downloading')) AS downloading''', account)
+        bot_summary = (f'<section style="margin-bottom:28px"><h3>{_t("Bot indexing")}</h3>'
+            f'<div>{_t("Bots")}: {stats["bots"]:,} · {_t("Indexed links")}: {stats["links"]:,} · {_t("Verified files")}: {stats["verified"]:,} · '
+            f'{_t("Pending")}: {stats["pending"]:,} · {_t("Downloads")}: {stats["downloading"]:,}</div></section>')
     # What the account's daily Telegram allowances went on today.
     import json as _json
     async with db_pool.acquire() as conn:
@@ -8745,12 +8874,18 @@ async def page_system():
     _names = {"resolveUsername": ("Looking a channel up by @username",
                                   "needed the first time a channel is read; Telegram tolerates a few hundred a day"),
               "join_chat": ("Joining a channel", "only when a file cannot be read without joining"),
+              "search_messages": ("Searching public bot sources", "Telegram message searches used for local bot indexing"),
+              "bot_search": ("Searching resource bots", "account-authorized title queries sent to bots"),
+              "bot_callback": ("Turning bot result pages", "buttons used to read further search results"),
+              "bot_start": ("Checking bot files", "opening bot resource links for verification or download"),
               "exportAuthorization": ("Opening another data center",
                                       "once per data center a file lives on, then reused")}
     _who = {"federation_validator": "checking channels for tgarr.me", "_thumb_get_messages": "thumbnails and previews",
             "_channel_gone_ask": "checking whether a channel still exists",
             "_mtproto_get_messages_with_auto_join": "opening a film, a song or a book",
-            "subscription_poller": "reading followed channels", "seed_validator": "checking channels for tgarr.me"}
+            "subscription_poller": "reading followed channels", "seed_validator": "checking channels for tgarr.me",
+            "query_page": "searching public bot sources", "execute": "searching resource bots",
+            "press": "turning bot result pages", "resolve": "checking bot files"}
     _rows = []
     for _m, (_label, _hint) in _names.items():
         _cap = (_caps.get("caps") or {}).get(_m)
@@ -8790,6 +8925,7 @@ async def page_system():
     body = """
 <h2 class="section">[[@System]]</h2>
 __ALLOWANCES__
+__BOT_SUMMARY__
 __USENET__
 <section style="margin-bottom:28px">
   <h3 style="color:#64748b;font-size:13px;text-transform:uppercase;letter-spacing:0.05em">[[@Workers]]</h3>
@@ -8899,7 +9035,7 @@ setInterval(loadDeepBackfill, 60000);
 }
 </style>
 """
-    body = _fill(body).replace("__ALLOWANCES__", allowances_html)
+    body = _fill(body).replace("__ALLOWANCES__", allowances_html).replace("__BOT_SUMMARY__", bot_summary)
     try:
         body = body.replace("__USENET__", await _usenet_system_html())
     except Exception as e:
@@ -8926,8 +9062,7 @@ _DASH_CACHE: dict = {"at": 0.0, "v": None}
 # first). Until then its rows are still in the tables - and the Dashboard went on counting
 # them: 130,000 items of five channels that had been removed hours before. For every number
 # on the Dashboard such a channel is gone the moment it is removed.
-_GOING = ("(SELECT id FROM channels WHERE unfollowed_at IS NOT NULL "
-          "AND NOT COALESCE(subscribed, FALSE) AND NOT COALESCE(is_joined, FALSE))")
+_GOING = ("(SELECT v.id FROM channels v WHERE NOT " + _channel_visible('v') + ")")
 
 
 @app.get("/")
@@ -8937,7 +9072,8 @@ async def root(request: Request, accept: Optional[str] = Header(None)):
             f"""SELECT (SELECT count(*) FROM channels WHERE id NOT IN {_GOING}) AS channels,
                       (SELECT count(*) FROM messages
                          WHERE channel_id NOT IN {_GOING})           AS messages,
-                      (SELECT count(*) FROM releases)                AS releases,
+                      (SELECT count(*) FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id
+                         WHERE r.primary_msg_id IS NULL OR m.channel_id NOT IN {_GOING}) AS releases,
                       (SELECT count(*) FROM messages
                          WHERE media_type='video' AND channel_id NOT IN {_GOING}) AS videos,
                       (SELECT count(*) FROM messages
@@ -8984,14 +9120,22 @@ async def root(request: Request, accept: Optional[str] = Header(None)):
     import datetime as _dt
     # The numbers below cost a few scans of the index. They change slowly:
     # work them out at most once a minute, not on every visit.
-    if time.time() - _DASH_CACHE["at"] > 60:
+    # Membership can change in the crawler without an API-side button click.
+    # Compare only the small set of excluded channel IDs so stale cached cards
+    # and counts disappear as soon as that change reaches the local database.
+    async with db_pool.acquire() as conn:
+        visibility = await conn.fetchval(
+            f"SELECT md5(COALESCE(string_agg(id::text, ',' ORDER BY id), '')) FROM channels WHERE id IN {_GOING}")
+    if time.time() - _DASH_CACHE["at"] > 60 or _DASH_CACHE.get("visibility") != visibility:
         async with db_pool.acquire() as conn:
             lib = await conn.fetchrow(
-                """SELECT (SELECT count(*) FROM releases WHERE category = 'movie') AS films,
-                          (SELECT count(*) FROM releases WHERE category = 'tv')    AS episodes,
-                          (SELECT count(*) FROM releases
-                            WHERE category IN ('movie', 'tv')
-                              AND created_at > NOW() - INTERVAL '24 hours')        AS rel_new""")
+                f"""SELECT (SELECT count(*) FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id
+                            WHERE r.category = 'movie' AND (r.primary_msg_id IS NULL OR m.channel_id NOT IN {_GOING})) AS films,
+                          (SELECT count(*) FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id
+                            WHERE r.category = 'tv' AND (r.primary_msg_id IS NULL OR m.channel_id NOT IN {_GOING})) AS episodes,
+                          (SELECT count(*) FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id
+                            WHERE r.category IN ('movie', 'tv') AND (r.primary_msg_id IS NULL OR m.channel_id NOT IN {_GOING})
+                              AND r.created_at > NOW() - INTERVAL '24 hours') AS rel_new""")
             new_today = {r["media_type"]: r["n"] for r in await conn.fetch(
                 f"""SELECT media_type, count(*) AS n FROM messages
                    WHERE indexed_at > NOW() - INTERVAL '24 hours' AND channel_id NOT IN {_GOING} GROUP BY 1""")}
@@ -9006,7 +9150,7 @@ async def root(request: Request, accept: Optional[str] = Header(None)):
                    JOIN messages m ON m.id = r.primary_msg_id
                    JOIN channels c ON c.id = m.channel_id
                    WHERE r.poster_url IS NOT NULL AND r.category IN ('movie', 'tv')
-                     AND COALESCE(c.audience, 'sfw') = 'sfw'""" + _pub() + """
+                     AND COALESCE(c.audience, 'sfw') = 'sfw' AND """ + _channel_visible('c') + _pub() + """
                    ORDER BY r.created_at DESC, r.id DESC LIMIT 60""")
             _seen, _uniq = set(), []
             for _r in latest:                       # one poster per title
@@ -9039,7 +9183,7 @@ async def root(request: Request, accept: Optional[str] = Header(None)):
                           AND (COALESCE(m.file_size, 0) >= 50 * 1024 * 1024 OR c.local_root IS NOT NULL)
                           AND NOT EXISTS (SELECT 1 FROM messages o JOIN channels oc ON oc.id = o.channel_id
                                           WHERE o.file_unique_id = m.file_unique_id AND o.id > m.id AND o.media_type = 'video'
-                                            AND COALESCE(oc.audience, 'sfw') = COALESCE(c.audience, 'sfw'){_pub("oc")})""")
+                                            AND COALESCE(oc.audience, 'sfw') = COALESCE(c.audience, 'sfw') AND {_channel_visible('oc')}{_pub("oc")})""")
                 _adult = _aud_sql(await _aud_default())
                 tile["photo"] = await conn.fetchval(
                     f"""SELECT count(DISTINCT COALESCE(m.thumb_md5, 'id-' || m.id::text))
@@ -9062,7 +9206,7 @@ async def root(request: Request, accept: Optional[str] = Header(None)):
                        FROM messages WHERE contributed_at IS NOT NULL""")
             except Exception:
                 shared = None
-        _DASH_CACHE.update(at=time.time(), v=(lib, new_today, per_day, latest, hb, shared))
+        _DASH_CACHE.update(at=time.time(), visibility=visibility, v=(lib, new_today, per_day, latest, hb, shared))
     lib, new_today, per_day, latest, hb, shared = _DASH_CACHE["v"]
     fetches = await _player_fetches()
     usage = await _cache_usage()
@@ -9368,7 +9512,7 @@ NSFW_RX = _re_aud.compile(
 # /var/log/tgarr-csam-flags.log for human + IWF/NCMEC review.
 CSAM_RX = _re_aud.compile(
     r"\b(loli|lolicon|shota|shotacon|child\s*porn|kid\s*porn|"
-    r"pre[\s_-]*teen|under[\s_-]*age|\bcp\d+|\bcp_)\b",
+    r"pre[\s_-]*teen|under[\s_-]*age|\bcp(?!125[0-8]\b)\d+|\bcp_)\b",
     _re_aud.IGNORECASE,
 )
 
@@ -9407,9 +9551,10 @@ async def api_channel_subscribe(username: str = Form(...)):
             "SELECT id FROM channels WHERE username ILIKE $1", u)
         if existing:
             await conn.execute(
-                """UPDATE channels SET subscribed=TRUE, unfollowed_at=NULL, purged_at=NULL,
+                """UPDATE channels SET subscribed=TRUE, unfollowed_at=NULL, purged_at=NULL, telegram_left_at=NULL,
                    last_polled_at=NULL, subscribe_error=NULL
                    WHERE id=$1""", existing)
+            _DASH_CACHE["at"] = 0
             return {"status": "ok", "message": f"already known — re-queued @{u}",
                     "channel_id": existing}
         # Synthesize a placeholder tg_chat_id below the legal range to avoid
@@ -9422,6 +9567,7 @@ async def api_channel_subscribe(username: str = Form(...)):
                ON CONFLICT (tg_chat_id) DO NOTHING
                RETURNING id""",
             placeholder, u, f"@{u} (resolving…)")
+    _DASH_CACHE["at"] = 0
     return {"status": "queued", "message": f"@{u} queued for first scan",
             "channel_id": new_id}
 
@@ -9447,6 +9593,7 @@ async def api_channel_unsubscribe(tg_chat_id: int):
                 "joined": "this is a chat your Telegram account is in: leave it in Telegram, or hide it here",
                 "private": "a private chat cannot be unfollowed: hide it here instead",
                 "local": "a folder on this computer: remove it under Settings, Local files"}[why]}, status_code=409)
+    _DASH_CACHE["at"] = 0
     return {"status": "ok"}
 
 
@@ -9459,6 +9606,7 @@ async def api_channel_hide(tg_chat_id: int, hide: int = 1):
                                   tg_chat_id, bool(hide))
     if done.endswith(" 0"):
         return JSONResponse({"status": "gone", "message": "not in the list"}, status_code=404)
+    _DASH_CACHE["at"] = 0
     return {"status": "ok", "hidden": bool(hide)}
 
 
@@ -9513,7 +9661,7 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
                  WHERE r.category IN ('movie', 'tv') GROUP BY 1)
                SELECT c.tg_chat_id, c.username, c.title, c.backfilled, c.members_count,
                       c.audience, c.subscribed, c.is_joined, c.dead_at, c.subscribe_error,
-                      c.purged_at, c.unfollowed_at, c.handle_known, c.web_preview, COALESCE(c.hidden, FALSE) AS hidden,
+                      c.purged_at, c.unfollowed_at, c.telegram_left_at, c.handle_known, c.web_preview, COALESCE(c.hidden, FALSE) AS hidden,
                       COALESCE(a.msgs, 0) AS msgs, COALESCE(a.media, 0) AS media,
                       COALESCE(a.videos, 0) AS videos, COALESCE(a.songs, 0) AS songs,
                       COALESCE(a.photos, 0) AS photos, COALESCE(a.docs, 0) AS docs,
@@ -9536,9 +9684,9 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
     # concerned, even while its index is still being cleared: it shows only
     # under "being cleared" (where it can be followed again in time).
     def _uf(r):
-        return bool(r["unfollowed_at"]) and not r["subscribed"] and not r["is_joined"]
+        return bool(r["unfollowed_at"] or r["telegram_left_at"]) and bool(r["username"]) and not r["subscribed"] and not r["is_joined"]
     kinds = {
-        "hidden": lambda r: r["hidden"],
+        "hidden": lambda r: r["hidden"] and not r["dead_at"] and not r["telegram_left_at"] and not _uf(r),
         "all": lambda r: not _uf(r),
         "films": lambda r: r["films"] > 0 and not _uf(r),
         "joined": lambda r: r["is_joined"],
@@ -9550,7 +9698,7 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
         "clearing": _uf,
     }
     # a hidden chat (the user's choice, QA 2026-11-17 #2) is under "hidden" only
-    kinds = {k: (f if k == "hidden" else (lambda r, f=f: not r["hidden"] and f(r))) for k, f in kinds.items()}
+    kinds = {k: (f if k == "hidden" else (lambda r, f=f, k=k: not r["hidden"] and not r["telegram_left_at"] and (k == "dead" or not r["dead_at"]) and f(r))) for k, f in kinds.items()}
     if show not in kinds:
         show = "all"
     counts = {k: sum(1 for r in rows if f(r)) for k, f in kinds.items()}
@@ -9608,8 +9756,6 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
                            if purge_on else _t("channels this install knows but no longer reads")))
            if counts["loose"] else "")
         + _chip_link(_t("no files") + _n("empty"), "/channels" + _cqs(show="empty", offset=None), show == "empty")
-        + (_chip_link(_t("gone") + _n("dead"), "/channels" + _cqs(show="dead", offset=None),
-                      show == "dead", _tip(_t("channels Telegram no longer serves"))) if counts["dead"] else "")
         + (_chip_link(_t("being cleared") + _n("clearing"), "/channels" + _cqs(show="clearing", offset=None),
                       show == "clearing",
                       _tip(_t("channels you unfollowed: their index is being cleared and they then disappear. Follow one again here to keep it."))) if counts["clearing"] else "")
@@ -9730,13 +9876,33 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
     else:
         listing = (f'<div class="ls">{head}{"".join(_row(r) for r in page)}</div>'
                    + _page_nav("/channels", _cqs, page_offset, page_size, len(page), len(view)))
+    owned_bots = await bot_catalog.list_dialogs(db_pool, _me_id(), q=q, adult_enabled=nsfw_on,
+                                                adult_regex=ADULT_TITLE_RX) if show in ('all','joined','subscribed') else []
+    bot_rows_html = ''.join(
+        f'<div class="ls-row">{_avatar(r["title"])}<div class="ls-main"><div class="ls-title">'
+        f'{html.escape(r["title"])}</div><div class="ls-sub">'
+        + (f'<a href="https://t.me/{html.escape(r["username"], quote=True)}" target="_blank" rel="noopener">'
+           f'@{html.escape(r["username"])}</a>' if r['username'] else '')
+        + (f'<span>{_t("{n} indexed links",n=format(r["links"],","))}</span>' if r['links'] else '')
+        + '</div></div>'
+        + f'<div class="ls-num"><b>{_fmt_count(r["films"]) if r["films"] else "–"}</b></div>'
+        + f'<div class="ls-num"><b>{_fmt_count(r["files"]) if r["files"] else "–"}</b></div>'
+        + '<div class="ls-num"><b>–</b></div>'
+        + f'<div class="ls-num lp"><b style="font-size:13px;font-weight:500">{_ago(r["last_post"]) or "–"}</b></div>'
+        + '<div class="ls-act"></div></div>' for r in owned_bots)
+    bot_head=_ls_head(((None,'Bots','ls-main','asc'),(None,'Films','ls-num','desc'),
+                       (None,'Files','ls-num','desc'),(None,'Members','ls-num','desc'),
+                       (None,'Latest post','ls-num lp','desc'),(None,'','ls-act','')),'','',lambda *_:'')
+    owned_bot_listing = (f'<h2 class="section">{_t("Bots")} <span class="count">{len(owned_bots):,}</span></h2>'
+                         f'<div class="ls">{bot_head}{bot_rows_html}</div>')
+    visible_total = counts[show] if show in ("hidden", "clearing") else counts["all"]
     body = (
         f'{_LIST_CSS}<style>.ls-num{{width:76px}}.ls-num.lp{{width:104px}}</style>'
         f'<h2 class="section">{_t("Channels")} <span class="count">'
-        + (_t("{n} of {total}", n=f"{len(view):,}", total=f"{len(rows):,}") if len(view) != len(rows) else f'{len(view):,}') + '</span>'
+        + (_t("{n} of {total}", n=f"{len(view):,}", total=f"{visible_total:,}") if len(view) != visible_total else f'{len(view):,}') + '</span>'
         '<span class="extra" style="color:var(--muted);font-size:12px;font-weight:400;text-transform:none;'
         'letter-spacing:0;margin-left:10px"><a href="/discover">' + _t("find more on Discover →") + '</a></span></h2>'
-        f'{search}<div class="bar-tools">{chips}</div>{listing}'
+        f'{search}<div class="bar-tools">{chips}</div>{listing}{owned_bot_listing}'
         # The button changes where it is. Reloading the page for one click
         # threw the reader back to the top of a long list every time.
         '<script>var tgUnfollowAsk=' + _js_str(
@@ -9828,7 +9994,7 @@ def _profile_pills(r) -> str:
 @app.get("/discover", response_class=HTMLResponse)
 async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] = None,
                         sort: str = "best", order: str = "", mine: int = 0, offset: int = 0,
-                        limit: int = 50):
+                        limit: int = 50, bot_offset: int = 0):
     async with db_pool.acquire() as conn:
         n_channels = await conn.fetchval("SELECT count(*) FROM channels")
         # (no account and nothing indexed: Discover is exactly where such an install starts)
@@ -9841,7 +10007,7 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         nsfw_on = await _is_nsfw_enabled()
         if audience == "nsfw" and not nsfw_on:
             audience = "sfw"
-        where = ["dismissed = FALSE"]
+        where = ["dismissed = FALSE", "registry_available = TRUE"]
         if audience in ("sfw", "nsfw"):
             where.append(f"audience = '{audience}'")
         kind = kind if kind in ("video", "books", "music") else ""
@@ -9856,9 +10022,15 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
                    last_file_at
             FROM discovered
             WHERE {' AND '.join(where)}""")
-        total = await conn.fetchval("SELECT count(*) FROM discovered WHERE dismissed = FALSE")
+        total = await conn.fetchval("SELECT count(*) FROM discovered WHERE dismissed = FALSE AND registry_available = TRUE")
         last_pull = await conn.fetchval("SELECT max(last_pulled_at) FROM discovered")
 
+    bot_offset = max(0, min(bot_offset, 1000000))
+    bot_audience = (audience if audience in ('sfw','nsfw') else 'any') if nsfw_on else 'sfw'
+    bot_rows = await bot_catalog.list_bots(db_pool, _me_id(), limit=51, offset=bot_offset, q=q,
+                                           audience=bot_audience, adult_regex=ADULT_TITLE_RX)
+    bot_more = len(bot_rows) > 50
+    bot_rows = bot_rows[:50]
     have = [r for r in rows if known.get(r["username"].lower())]
     view = rows if mine else [r for r in rows if not known.get(r["username"].lower())]
     if q:
@@ -9895,7 +10067,7 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
                "q": q, "sort": sort if sort != "best" else None,
                "order": order if order != dfirst.get(sort, "desc") else None,
                "mine": 1 if mine else None,
-               "limit": limit if limit != 50 else None}
+               "limit": limit if limit != 50 else None, "bot_offset": bot_offset or None}
         cur.update(over)
         bits = [f"{k}={_q(str(v))}" for k, v in cur.items() if v not in (None, "", 0)]
         return "?" + "&".join(bits) if bits else ""
@@ -9998,6 +10170,27 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         listing = (f'<div class="ls">{dhead}{"".join(_card(r) for r in page)}</div>'
                    + _page_nav("/discover", _dq, page_offset, page_size, len(page), len(view)))
 
+    def _bot_card(r):
+        title = html.escape(r["title"] or r["username"])
+        username = html.escape(r["username"])
+        following = bool(r["subscribed"])
+        button = ""
+        if _me_id():
+            button = (f'<button class="abtn{'' if following else ' pri'}" '
+                      f'data-id="{int(r["bot_id"])}" data-following="{int(following)}" '
+                      f'onclick="tgBotFollow(this)">{_t("Following") if following else "+ " + _t("Follow")}</button>')
+        return (f'<div class="ls-row">{_avatar(r["title"] or r["username"])}'
+                f'<div class="ls-main"><div class="ls-title">{title}</div>'
+                f'<div class="ls-sub">@{username}</div></div><div class="ls-act">{button}</div></div>')
+
+    bot_nav = ''
+    if bot_offset:
+        bot_nav += f'<a class="btn ghost" href="/discover{_dq(bot_offset=max(0, bot_offset-50))}">&larr;</a>'
+    if bot_more:
+        bot_nav += f'<a class="btn ghost" href="/discover{_dq(bot_offset=bot_offset+50)}">&rarr;</a>'
+    bot_listing = (f'<h2 class="section">{_t("Bots")}</h2><div class="ls">'
+                   + "".join(_bot_card(r) for r in bot_rows) + '</div>' + bot_nav)
+
     body = (
         f'{_LIST_CSS}<style>.ls-num{{width:76px}}.ls-num.lp{{width:104px}}</style>'
         f'<h2 class="section">{_t("Discover")} <span class="count">{len(view):,}</span>'
@@ -10005,7 +10198,7 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         f'letter-spacing:0;margin-left:10px">{_t("public channels other tgarr installs index")} · '
         + _t("{n} on tgarr.me", n=f"{total or 0:,}")
         + (' · ' + _t("list from {when}", when=html.unescape(_ago(last_pull))) if last_pull else '') + '</span></h2>'
-        f'{search}<div class="bar-tools">{chips}</div>{listing}'
+        f'{search}<div class="bar-tools">{chips}</div>{listing}{bot_listing}'
         + _fill(
         '<script>'
         '(() => {'
@@ -10035,6 +10228,14 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         '    } finally {'
         '      btn.disabled = false; btn.textContent = "↻ [[@js:Refresh list]]";'
         '    }'
+        '  };'
+        '  window.tgBotFollow = async function(btn) {'
+        '    const following = btn.dataset.following === "1";'
+        '    btn.disabled = true;'
+        '    try {'
+        '      const response = await fetch("/api/bots/" + encodeURIComponent(btn.dataset.id) + (following ? "/unsubscribe" : "/subscribe"), {method:"POST"});'
+        '      if (response.ok) { btn.dataset.following = following ? "0" : "1"; btn.textContent = following ? "+ [[@js:Follow]]" : "??? [[@js:Following]]"; btn.classList.toggle("pri", following); }'
+        '    } catch(e) {} finally { btn.disabled = false; }'
         '  };'
         '  window.tgDiscoverSubscribe = async function(btn) {'
         '    const u = btn.dataset.uname;'
@@ -10573,18 +10774,32 @@ _UN_SKETCH_COLS = ("id", "name", "kind", "size", "grp", "poster", "posted_from",
 
 
 async def _usenet_tidy() -> dict:
-    """The cards kept here brought into line with usenet_rules as they are now: adult ones
-    labelled, those that are never kept deleted. At start and after cards are taken in -
-    whatever way they came (this install's own reading, the older scanner, the registry)."""
+    """Reconcile existing cards in short commits so startup DDL is not blocked.
+
+    Each batch uses the primary key rather than evaluating a regex while
+    holding a table-wide write transaction across the complete index.
+    Newly arriving cards are already screened at ingestion; a card inserted
+    behind the cursor is checked by the next periodic pass.
+    """
     R = usenet_rules
-    async with db_pool.acquire() as conn:
-        labelled = await conn.execute(
-            "UPDATE usenet_cards SET audience = 'nsfw' WHERE audience <> 'nsfw' AND (name ~* $1 OR grp ~* $2)",
-            R.ADULT_NAME_SQL, R.ADULT_GROUP_SQL)
-        gone = await conn.execute(
-            """DELETE FROM usenet_cards WHERE name ~* $1 OR grp ~* $2 OR (audience = 'nsfw' AND name ~* $3)""",
-            R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL, R.MINOR_SQL)
-    out = {"labelled_adult": int(labelled.split()[-1]), "deleted": int(gone.split()[-1])}
+    out = {"labelled_adult": 0, "deleted": 0}
+    after = None
+    while True:
+        async with db_pool.acquire() as conn:
+            ids = [r["id"] for r in await conn.fetch(
+                "SELECT id FROM usenet_cards WHERE ($1::text IS NULL OR id>$1) ORDER BY id LIMIT 256", after)]
+            if not ids:
+                break
+            labelled = await conn.execute(
+                "UPDATE usenet_cards SET audience = 'nsfw' WHERE id=ANY($3::text[]) AND audience <> 'nsfw' AND (name ~* $1 OR grp ~* $2)",
+                R.ADULT_NAME_SQL, R.ADULT_GROUP_SQL, ids)
+            gone = await conn.execute(
+                "DELETE FROM usenet_cards WHERE id=ANY($4::text[]) AND (name ~* $1 OR grp ~* $2 OR (audience = 'nsfw' AND name ~* $3))",
+                R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL, R.MINOR_SQL, ids)
+        out["labelled_adult"] += int(labelled.split()[-1])
+        out["deleted"] += int(gone.split()[-1])
+        after = ids[-1]
+        await asyncio.sleep(0)
     if out["labelled_adult"] or out["deleted"]:
         logging.getLogger("tgarr").info("[usenet] cards put in line with the rules: %s", out)
     return out
@@ -10710,6 +10925,37 @@ def _usenet_index_window(cfg: dict, w: dict, budget: int = 0) -> dict:
                       "not_part": c_["not a part"]}}
 
 
+async def _usenet_durable_capability():
+    """Probe infrequently; old registries are never given unbounded reports."""
+    import central_download_budget as budget
+    now=int(time.time())
+    async with db_pool.acquire() as conn:
+        cached=await conn.fetchval("SELECT value FROM config WHERE key='usenet_durable_capability'") or ''
+    try:
+        stamp,value=cached.split('|',1);stamp=int(stamp)
+        if 0<=now-stamp<21600:return value=='1'
+    except (ValueError,TypeError):pass
+    # Capability checks are background work; spread fresh installations and
+    # mass upgrades instead of hitting the registry at the same instant.
+    import random
+    await asyncio.sleep(random.uniform(0,1800))
+    supported=False
+    try:
+        async with db_pool.acquire() as conn:
+            token=await budget.reserve(conn,budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES')))
+        if token is None:return False
+        supported,wire=await asyncio.to_thread(usenet_client.capabilities,UPDATE_REGISTRY_URL)
+        try:
+            async with db_pool.acquire() as conn:await budget.settle(conn,token,wire)
+        except Exception:pass
+    except Exception:
+        supported=False
+    async with db_pool.acquire() as conn:
+        await conn.execute("""INSERT INTO config(key,value) VALUES('usenet_durable_capability',$1)
+            ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()""",str(now)+'|'+('1' if supported else '0'))
+    return supported
+
+
 async def _usenet_index_worker():
     logu = logging.getLogger("tgarr")
     await asyncio.sleep(40)
@@ -10728,6 +10974,29 @@ async def _usenet_index_worker():
             if not (cfg.get("index") and cfg.get("enabled") and cfg.get("host")):
                 _UN_INDEX["state"] = "off"
                 await asyncio.sleep(120)
+                continue
+            import usenet_outbox
+            import upload_budget
+            async def post_report(path,wire):
+                return await asyncio.to_thread(usenet_client.post_wire,UPDATE_REGISTRY_URL,path,wire)
+            upload_limit=upload_budget.daily_limit(os.environ.get('TGARR_BACKGROUND_UPLOAD_DAILY_BYTES'))
+            outcome=await usenet_outbox.drain_one(db_pool,upload_limit,post_report)
+            if outcome=='sent':
+                await asyncio.sleep(1)
+                continue
+            async with db_pool.acquire() as conn:
+                queued=await conn.fetchval('SELECT EXISTS(SELECT 1 FROM usenet_report_outbox)')
+            if queued or outcome in ('budget','retry','stale'):
+                await asyncio.sleep(900)
+                continue
+            # A staged chunk must fit even if this installation deliberately
+            # sets a very small daily upload allowance.
+            if upload_limit//4 < 4096:
+                await asyncio.sleep(21600)
+                continue
+            if not await _usenet_durable_capability():
+                logu.info("[usenet-index] durable reporting unavailable; background contribution deferred")
+                await asyncio.sleep(21600)
                 continue
             if not await _usenet_ready():
                 _UN_INDEX["state"] = "the news server is not answering"
@@ -10754,6 +11023,9 @@ async def _usenet_index_worker():
             wins = await asyncio.to_thread(usenet_client.lease, UPDATE_REGISTRY_URL, uuid_, TGARR_VERSION, cfg["host"], None,
                                            budget, sorted(own))
             wins = [x for x in wins if x.get("grp") in own]
+            # A grant is required for durable, budgeted submission; never
+            # fall back to an unbounded legacy report if support changes.
+            wins = [x for x in wins if isinstance(x.get('report_grant'),str) and x['report_grant']]
             # A window that could not be read is left alone for six hours. The registry gives
             # back what an install still holds, so without this one bad window was handed out
             # again every ten minutes and nothing else was ever read.
@@ -10769,7 +11041,7 @@ async def _usenet_index_worker():
                 _UN_INDEX["state"] = "was handed a group that is not read; waiting"
                 await asyncio.sleep(3600)
                 continue
-            _UN_INDEX.update(state="reading", window=w, at=time.time())
+            _UN_INDEX.update(state="reading", window={k:v for k,v in w.items() if k!="report_grant"}, at=time.time())
             logu.info("[usenet-index] window %s: %s %s, %s", w["id"], w["grp"],
                       time.strftime("%Y-%m-%d", time.gmtime(w["t_from"])), w["mode"])
             res = await asyncio.to_thread(_usenet_index_window, cfg, w, budget)
@@ -10784,16 +11056,16 @@ async def _usenet_index_worker():
                 for key in ("usenet_today", "usenet_index_today"):
                     await _usenet_count(conn, key, day, n_read)
             kept = await _usenet_keep(res["cards"], cfg.get("host"))      # read here: this server's numbers
-            out = await asyncio.to_thread(
-                usenet_client.report, UPDATE_REGISTRY_URL, uuid_, TGARR_VERSION, cfg["host"], w["id"], res["stats"],
-                res["posters"], [{k: v for k, v in c.items() if k != "grp"} for c in res["cards"]], res["empty"])
-            _UN_INDEX.update(state="idle", last={"window": w["id"], "grp": w["grp"], "mode": w["mode"], "cards": len(res["cards"]),
-                                                  "kept": kept, "accepted": out["accepted"], "refused": out["refused"],
-                                                  "stats": res["stats"], "at": time.time()})
-            logu.info("[usenet-index] window %s done: %s headers in %ss (%.1f MB), %s cards, registry took %s, refused %s",
-                      w["id"], f"{res['stats']['headers']:,}", res["stats"]["seconds"], res["stats"]["bytes"] / 1e6,
-                      len(res["cards"]), out["accepted"], out["refused"])
-            await asyncio.sleep(5)
+            wires=await asyncio.to_thread(usenet_outbox.build,uuid_,TGARR_VERSION,
+                usenet_client.provider_key(cfg['host']),w['id'],w['report_grant'],res['stats'],res['posters'],
+                [{k:v for k,v in card.items() if k!='grp'} for card in res['cards']],res['empty'],
+                min(usenet_outbox.MAX_CHUNK,upload_limit//4))
+            async with db_pool.acquire() as conn:
+                await usenet_outbox.stage(conn,w['id'],wires)
+            _UN_INDEX.update(state="idle",last={"window":w['id'],"grp":w['grp'],"mode":w['mode'],
+                "cards":len(res['cards']),"kept":kept,"accepted":None,"refused":{},"stats":res['stats'],"at":time.time()})
+            logu.info("[usenet-index] window %s indexed locally; %d report chunks queued",w['id'],len(wires))
+            await asyncio.sleep(1)
         except Exception as e:
             _UN_INDEX["state"] = f"waiting after a problem: {type(e).__name__}: {str(e)[:120]}"
             logu.warning("[usenet-index] %s: %s", type(e).__name__, str(e)[:200])
@@ -12387,6 +12659,86 @@ function voTry(){{
 poll();
 </script>"""
     return HTMLResponse(_layout("Voice", "/settings", _fill(body), page_title="Reading aloud", top_actions_html=""))
+
+
+@app.get('/settings/debrid', response_class=HTMLResponse)
+async def page_settings_debrid(request: Request):
+    cfg = await _debrid_settings()
+    base = _base_url(request)
+    cards = []
+    for key, label in (('real-debrid','Real-Debrid'),('alldebrid','AllDebrid'),('torbox','TorBox'),
+                       ('premiumize','Premiumize')):
+        account=cfg['providers'][key]
+        supported=key in debrid_config.SUPPORTED
+        checked=' checked' if account['enabled'] and supported else ''
+        disabled='' if supported else ' disabled'
+        status=_t('Token saved') if account['token'] else _t('Token not set')
+        if not supported: status=_t('Coming soon')
+        placeholder=(_t('Coming soon') if not supported else
+                     _t('Leave blank to keep token') if account['token'] else _t('Enter API token'))
+        clear=(f'<label class="db-clear"><input type="checkbox" class="db-clear-token" onchange="dbClear(this)"/> {_t("Clear saved token")}</label>'
+               if account['token'] and supported else '')
+        cards.append(f'''<div class="db-provider" data-provider="{key}">
+<label class="db-choice"><input type="checkbox" class="db-on"{checked}{disabled} onchange="dbToggle(this)"/><strong>{label}</strong></label>
+<small>{status}</small><input class="db-token" type="password" autocomplete="new-password"{disabled}
+ placeholder="{placeholder}" aria-label="{label} {_t('Provider API token')}"/>{clear}</div>''')
+    provider_cards=''.join(cards)
+    body = f'''<style>
+.db-box{{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:20px}}
+.db-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin:16px 0}}
+.db-grid label{{display:flex;flex-direction:column;gap:6px;min-width:0;color:var(--muted)}}
+.db-grid input{{box-sizing:border-box;width:100%;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}}
+.db-grid input:focus-visible,.db-provider input:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}
+.db-providers{{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:12px;margin:14px 0 20px}}
+.db-provider{{display:flex;flex-direction:column;gap:9px;min-width:0;padding:14px;border:1px solid var(--border);border-radius:10px}}
+.db-provider:has(.db-on:checked){{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--surface))}}
+.db-provider:has(.db-on:disabled){{opacity:.6}}
+.db-choice,.db-clear{{display:flex;align-items:center;gap:9px;cursor:pointer}}
+.db-choice input,.db-clear input{{width:16px;height:16px;flex:none;accent-color:var(--accent)}}
+.db-provider small,.db-clear{{color:var(--muted);font-size:13px}}
+.db-token{{box-sizing:border-box;width:100%;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}}
+</style>
+<div class="db-box"><h3>Debrid</h3>
+<p>{_t("Use your Debrid account to download releases selected by Sonarr or Radarr. Your indexer supplies the releases; tgarr downloads the files to this machine.")}</p>
+<p style="margin:16px 0 0;color:var(--muted)">{_t("Only checked providers with a saved token are used. Unchecking keeps their settings.")}</p>
+<div class="db-providers" role="group" aria-label="{_t('Providers')}">{provider_cards}</div>
+<button class="btn" onclick="dbSave()">{_t("Save")}</button>
+<span class="db-msg" style="margin-left:10px;color:var(--muted)"></span>
+<p><a href="https://real-debrid.com/apitoken" target="_blank" rel="noopener">{_t("Get your Real-Debrid API token")}</a>
+ &middot; <a href="https://real-debrid.com/?id=21146510" target="_blank" rel="noopener">{_t("Sign up for Real-Debrid (affiliate link)")}</a>
+ &middot; <a href="https://torbox.app/subscription?referral=fcf42222-e6cf-4472-8208-e0710506a4ef" target="_blank" rel="noopener">{_t("Sign up for TorBox (affiliate link)")}</a></p></div>
+<div class="db-box"><h3>{_t("In Sonarr and Radarr")}</h3>
+<p>{_t("Add qBittorrent as a download client, using the username and password below. Keep your existing torrent indexer.")}</p>
+<div class="db-grid">
+<label>{_t("Download client username")}<input id="dbUser" autocomplete="off" value="{html.escape(cfg['username'], quote=True)}"/></label>
+<label>{_t("Download client password")}<input id="dbPass" type="password" autocomplete="new-password" placeholder="{_t('Leave empty to keep the saved password') if cfg['password'] else ''}"/></label>
+</div>
+<button class="btn" onclick="dbSave()">{_t("Save")}</button>
+<span class="db-msg" style="margin-left:10px;color:var(--muted)"></span>
+<p>{_t("Host and port")}: <code>{html.escape(base)}</code><br/>{_t("URL Base")}: <code>/debrid</code></p>
+<p>{_t("If the download path differs between containers, configure a remote path mapping in Sonarr or Radarr.")}</p></div>
+<script>
+function dbClear(box){{if(box.checked)box.closest('.db-provider').querySelector('.db-on').checked=false;}}
+function dbToggle(box){{
+ const clear=box.closest('.db-provider').querySelector('.db-clear-token');
+ if(box.checked&&clear)clear.checked=false;
+}}
+async function dbSave(){{
+ const messages=document.querySelectorAll('.db-msg'); messages.forEach(msg=>msg.textContent='');
+ const providers={{}};
+ document.querySelectorAll('.db-provider').forEach(card=>{{
+  const clear=card.querySelector('.db-clear-token');
+  providers[card.dataset.provider]={{enabled:card.querySelector('.db-on').checked,
+   token:card.querySelector('.db-token').value,clear:!!(clear&&clear.checked)}};
+ }});
+ const data={{username:document.getElementById('dbUser').value,password:document.getElementById('dbPass').value,providers}};
+ try{{const r=await fetch('/api/debrid/settings',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(data)}});
+ if(!r.ok)throw new Error(); location.reload();
+ }}catch(e){{messages.forEach(msg=>msg.textContent="{_tj('Could not save. Check the account fields.')}");}}
+}}
+</script>'''
+    return HTMLResponse(_layout('Debrid', '/settings', _fill(body), page_title='Debrid', top_actions_html=''),
+                        headers={'Cache-Control':'no-store'})
 
 
 @app.get("/settings/usenet", response_class=HTMLResponse)
@@ -15875,7 +16227,7 @@ async def page_videos(q: Optional[str] = None, limit: int = 120,
         where.append(
             "NOT EXISTS (SELECT 1 FROM messages o JOIN channels oc ON oc.id = o.channel_id "
             "WHERE o.file_unique_id = m.file_unique_id AND o.id > m.id AND o.media_type = 'video' "
-            "AND COALESCE(oc.audience, 'sfw') = COALESCE(c.audience, 'sfw')" + _pub("oc") + ")")
+            "AND COALESCE(oc.audience, 'sfw') = COALESCE(c.audience, 'sfw') AND " + _channel_visible('oc') + _pub("oc") + ")")
     page_size = max(1, min(limit, 500))
     page_offset = max(0, offset)
     where_nosrc = list(where)
@@ -15890,20 +16242,50 @@ async def page_videos(q: Optional[str] = None, limit: int = 120,
             f"SELECT count(*) FROM messages m "
             f"JOIN channels c ON c.id = m.channel_id "
             f"WHERE {where_sql}", *params)
-        rows = await conn.fetch(
-            f"SELECT m.id, m.file_name, m.file_size, m.caption, m.posted_at, "
+        channel_sql=(f"SELECT m.id, m.file_name, m.file_size, m.caption, m.posted_at, "
             f"m.thumb_path, m.local_path, m.file_dc, "
             f"EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id = m.id) AS fav, "
             f"c.title AS ch_title, c.username AS ch_user, c.audience, "
             f"r.id AS release_id, r.canonical_title, r.quality, r.movie_title, r.series_title, "
-            f"r.part AS rel_part, r.movie_year, m.duration_sec "
+            f"r.part AS rel_part, r.movie_year, m.duration_sec,false AS _is_bot,NULL::text AS _bot_safety,NULL::text AS _bot_guid "
             f"FROM messages m "
             f"JOIN channels c ON c.id = m.channel_id "
             f"LEFT JOIN releases r ON r.primary_msg_id = m.id "
-            f"WHERE {where_sql} "
-            f"ORDER BY {'m.file_size DESC NULLS LAST, m.id DESC' if sort == 'size' else 'm.posted_at DESC NULLS LAST'} "
-            f"LIMIT {page_size} OFFSET {page_offset}",
-            *params)
+            f"WHERE {where_sql}")
+        bot_where=["br.state='ready'","br.release_guid IS NOT NULL","br.file_unique_id IS NOT NULL",
+            "br.media_verified_at>now()-interval '45 days'","bb.verified","bb.health='live'",
+            "(EXISTS(SELECT 1 FROM bot_index_resources bx JOIN bot_index_origins bo ON bo.bot_id=bx.bot_id "
+            "AND bo.start_payload=bx.start_payload JOIN bot_index_public_sources bs ON bs.bot_id=bo.bot_id "
+            "AND bs.chat_id=bo.chat_id AND bs.sender_id=bo.sender_id WHERE bx.bot_id=br.bot_id "
+            "AND bx.start_payload=br.start_payload AND bx.health<>'dead' AND bo.chat_id=br.verified_chat_id "
+            "AND bo.sender_id=br.verified_sender_id AND bo.message_id=br.verified_message_id "
+            "AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + ")","bb.health_generation=br.verified_bot_generation"]
+        bot_params=list(params); bot_params.append(_me_id() or 0); bot_where.append(f'br.account_id=${len(bot_params)}')
+        if q:
+            for i,_word in enumerate(q.split(),1):
+                bot_where.append(f'(br.source_title ILIKE ${i} OR br.file_name ILIKE ${i})')
+        if aud!='any':
+            bot_params.append(ADULT_TITLE_RX); n=len(bot_params)
+            adult=f"(bb.audience='nsfw' OR br.source_audience='nsfw' OR br.source_title ~* ${n} OR COALESCE(br.file_name,'') ~* ${n} OR bb.username ~* ${n} OR bb.title ~* ${n})"
+            bot_where.append(adult if aud=='nsfw' else 'NOT '+adult)
+        if min_mb and min_mb>0: bot_where.append(f'COALESCE(br.file_size,0)>={min_mb*1024*1024}')
+        if local: bot_where.append("br.download_state='ready'")
+        if fav or src: bot_where.append('false')
+        bot_sql=("SELECT br.id,br.file_name,br.file_size,br.source_title AS caption,br.media_verified_at AS posted_at,"
+            "NULL::text AS thumb_path,br.local_path,NULL::integer AS file_dc,false AS fav,bb.title AS ch_title,"
+            "bb.username AS ch_user,bb.audience,NULL::bigint AS release_id,NULL::text AS canonical_title,"
+            "br.release_quality AS quality,NULL::text AS movie_title,NULL::text AS series_title,NULL::integer AS rel_part,"
+            "br.release_year AS movie_year,NULL::integer AS duration_sec,true AS _is_bot,"
+            "concat_ws(' ',br.source_title,br.file_name,bb.username,bb.title) AS _bot_safety,br.release_guid AS _bot_guid "
+            "FROM bot_media_requests br JOIN bot_index_bots bb ON bb.bot_id=br.bot_id "
+            "JOIN bot_index_subscriptions sub ON sub.bot_id=br.bot_id AND sub.account_id=br.account_id WHERE "
+            +' AND '.join(bot_where))
+        bot_count=await conn.fetchval('SELECT count(*) FROM ('+bot_sql+') bot_rows',*bot_params)
+        total+=bot_count
+        order='file_size DESC NULLS LAST,id DESC' if sort=='size' else 'posted_at DESC NULLS LAST,_is_bot,id DESC'
+        rows=await conn.fetch('SELECT * FROM ('+channel_sql+' UNION ALL '+bot_sql+') combined ORDER BY '
+            +order+f' LIMIT {page_size} OFFSET {page_offset}',*bot_params)
+        rows=[r for r in rows if not r['_is_bot'] or not CSAM_RX.search(r['_bot_safety'] or '')]
 
     def _qs(**overrides):
         defaults = {"q": q,
@@ -15952,6 +16334,10 @@ async def page_videos(q: Optional[str] = None, limit: int = 120,
             title = html.unescape(_t("{title} — part {n}", title=title, n=r["rel_part"]))
         ch = r["ch_title"] or r["ch_user"] or ""
         date = _fmt_time(r["posted_at"])[:10] if r["posted_at"] else ""
+        if r['_is_bot']:
+            return _media_card(msg_id=r['id'],title=title,sub=ch,img='',size=r['file_size'],
+                               quality=r['quality'],saved=bool(r['local_path']),wide=True,
+                               guid=r['_bot_guid'],watch_url=f"/bot-media/watch/{r['id']}")
         return _media_card(
             msg_id=r["id"], title=title, sub=" · ".join(x for x in (ch, date) if x),
             img=f'/api/thumb/{r["id"]}', size=r["file_size"], file_dc=r.get("file_dc"),
@@ -16048,9 +16434,9 @@ def _fmt_dur_short(sec) -> str:
 
 def _media_card(*, msg_id, title, img, sub="", size=None, file_dc=None, my_dc=None,
                 quality=None, saved=False, versions=0, work=None, part=None,
-                guid=None, fav=None, wide=False, duration=None, fallback="🎬") -> str:
+                guid=None, fav=None, wide=False, duration=None, fallback="🎬",watch_url=None) -> str:
     """One card for a film, an episode or a plain video."""
-    watch = f"/watch/{msg_id}"
+    watch = watch_url or f"/watch/{msg_id}"
     img_html = (f'<img src="{html.escape(img, quote=True)}" loading="lazy" alt="" '
                 f'onerror="this.remove()"/>' if img else "")
     badges = ""
@@ -16073,7 +16459,7 @@ def _media_card(*, msg_id, title, img, sub="", size=None, file_dc=None, my_dc=No
     if guid and _signed_in():
         acts += (f'<button class="b grab-btn" data-guid="{guid}" onclick="tgGrab(this)" '
                  f'title="{_t("save it to the download folder (the one Sonarr/Radarr read)")}">⬇ {_t("Grab")}</button>')
-    elif _signed_in() or saved:
+    elif (_signed_in() or saved) and not watch_url:
         # signed out, only a file that is already on this machine can be handed over
         acts += (f'<a class="b sq" href="/media/{msg_id}" download title="{_t("download to this device")}">⬇</a>')
     if fav is not None:
@@ -16117,6 +16503,10 @@ _FAV_CARD_JS = ('<script>function tgFavCard(b,id){fetch("/api/fav/"+id,{method:"
 
 def _release_card(r, my_dc=None) -> str:
     """A film or an episode."""
+    if _rk(r,'_is_bot'):
+        return _media_card(msg_id=-r['id'],title=r['name'],sub='',img='',size=r['size_bytes'],
+                           quality=r['quality'],saved=bool(r['local_path']),wide=True,
+                           guid=r['guid'],watch_url=f"/bot-media/watch/{-r['id']}")
     title = _rk(r, "canonical_title") or (r["name"] or "").replace(".", " ")
     bits = []
     if r["category"] == "tv" and r["season"] is not None:
@@ -16154,7 +16544,7 @@ async def page_releases(q: Optional[str] = None, cat: Optional[str] = None,
               "name": "lower(COALESCE(NULLIF(canonical_title, ''), name)), id"}
     if sort not in _sorts:
         sort = "best"
-    where = ["1=1"]
+    where = [_channel_visible('c')]
     if not _signed_in():
         where.append("(c.username IS NOT NULL OR c.local_root IS NOT NULL)")
     params = []
@@ -16202,7 +16592,41 @@ async def page_releases(q: Optional[str] = None, cat: Optional[str] = None,
     if work:
         params.append(work[:300])
         _work_filter = f"WHERE wk = ${len(params)}"
-    sql = (f"WITH base AS (SELECT r.id, r.guid, r.name, r.category, r.season, r.episode, r.quality, "
+    def _bot_base(query_params,only_count=False):
+        terms=["br.state='ready'","br.release_guid IS NOT NULL","br.file_unique_id IS NOT NULL",
+            "br.media_verified_at>now()-interval '45 days'","bb.verified","bb.health='live'",
+            "(EXISTS(SELECT 1 FROM bot_index_resources bx JOIN bot_index_origins bo ON bo.bot_id=bx.bot_id "
+            "AND bo.start_payload=bx.start_payload JOIN bot_index_public_sources bs ON bs.bot_id=bo.bot_id "
+            "AND bs.chat_id=bo.chat_id AND bs.sender_id=bo.sender_id WHERE bx.bot_id=br.bot_id "
+            "AND bx.start_payload=br.start_payload AND bx.health<>'dead' AND bo.chat_id=br.verified_chat_id "
+            "AND bo.sender_id=br.verified_sender_id AND bo.message_id=br.verified_message_id "
+            "AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + ")","bb.health_generation=br.verified_bot_generation"]
+        query_params.append(_me_id() or 0); terms.append(f'br.account_id=${len(query_params)}')
+        if q:
+            for i,_word in enumerate(q.split(),1):
+                terms.append(f'(br.source_title ILIKE ${i} OR br.file_name ILIKE ${i})')
+        if cat in ('movie','tv'): terms.append(f"br.release_category='{cat}'")
+        if min_mb and min_mb>0: terms.append(f'COALESCE(br.file_size,0)>={min_mb*1024*1024}')
+        if aud!='any':
+            query_params.append(ADULT_TITLE_RX); n=len(query_params)
+            adult=f"(bb.audience='nsfw' OR br.source_audience='nsfw' OR br.source_title ~* ${n} OR COALESCE(br.file_name,'') ~* ${n} OR bb.username ~* ${n} OR bb.title ~* ${n})"
+            terms.append(adult if aud=='nsfw' else 'NOT '+adult)
+        source=(" FROM bot_media_requests br JOIN bot_index_bots bb ON bb.bot_id=br.bot_id "
+                "JOIN bot_index_subscriptions sub ON sub.bot_id=br.bot_id AND sub.account_id=br.account_id WHERE "+' AND '.join(terms))
+        if only_count: return "SELECT -br.id AS id,NULL::text AS wk"+source
+        return ("SELECT -br.id AS id,br.release_guid AS guid,br.source_title AS name,br.release_category AS category,"
+                "br.release_season AS season,br.release_episode AS episode,br.release_quality AS quality,"
+                "br.file_size AS size_bytes,br.media_verified_at AS posted_at,0.7::double precision AS parse_score,"
+                "NULL::text AS poster_url,NULL::text AS canonical_title,NULL::bigint AS primary_msg_id,0 AS grab_count,"
+                "NULL::integer AS file_dc,bb.audience,NULL::integer AS part,br.local_path,br.release_year AS movie_year,"
+                "NULL::text AS wk,0 AS qr,0 AS same_dc,0.7::double precision AS composite_score,true AS _is_bot,"
+                "concat_ws(' ',br.source_title,br.file_name,bb.username,bb.title) AS _bot_safety"+source)
+    if work:
+        _count_params.append(work[:300])
+    _count_work_idx=len(_count_params) if work else None
+    bot_sql=_bot_base(params)
+    bot_count_sql=_bot_base(_count_params,True)
+    sql = (f"WITH base AS (SELECT r.id, r.guid::text AS guid, r.name, r.category, r.season, r.episode, r.quality, "
           f"r.size_bytes, r.posted_at, r.parse_score, r.poster_url, r.canonical_title, "
           f"r.primary_msg_id, r.grab_count, m.file_dc, c.audience, r.part, m.local_path, "
           f"r.movie_year, "
@@ -16212,10 +16636,10 @@ async def page_releases(q: Optional[str] = None, cat: Optional[str] = None,
           f"   * (CASE r.quality WHEN '2160p' THEN 1.4 WHEN '1080p' THEN 1.2 WHEN '720p' THEN 1.0 ELSE 0.8 END) "
           f"   * (1 + LEAST(LOG(r.grab_count + 1) / 3.0, 1.0)) "
           f"   * (1.0 / (1 + EXTRACT(EPOCH FROM (NOW() - COALESCE(r.posted_at, NOW())))/86400 * 0.005)) "
-          f"  ) AS composite_score "
+          f"  ) AS composite_score,false AS _is_bot,NULL::text AS _bot_safety "
           f"FROM releases r LEFT JOIN messages m ON m.id = r.primary_msg_id "
           f"LEFT JOIN channels c ON c.id = m.channel_id "
-          f"WHERE {' AND '.join([_qual(w) for w in where])}), "
+          f"WHERE {' AND '.join([_qual(w) for w in where])} UNION ALL {bot_sql}), "
           f"ranked AS (SELECT *, "
           f"  row_number() OVER (PARTITION BY COALESCE(wk, 'id:' || id::text) ORDER BY {_order}) AS rn, "
           f"  count(*) OVER (PARTITION BY COALESCE(wk, 'id:' || id::text)) AS versions "
@@ -16228,14 +16652,13 @@ async def page_releases(q: Optional[str] = None, cat: Optional[str] = None,
     count_sql = (f"WITH base AS (SELECT r.id, {_WORK_KEY_SQL} AS wk FROM releases r "
                  f"LEFT JOIN messages m ON m.id = r.primary_msg_id "
                  f"LEFT JOIN channels c ON c.id = m.channel_id "
-                 f"WHERE {' AND '.join([_qual(w) for w in where])}) "
-                 + (f"SELECT count(*) FROM base WHERE wk = ${len(_count_params) + 1}" if work else
+                 f"WHERE {' AND '.join([_qual(w) for w in where])} UNION ALL {bot_count_sql}) "
+                 + (f"SELECT count(*) FROM base WHERE wk = ${_count_work_idx}" if work else
                     f"SELECT count(DISTINCT COALESCE(wk, 'id:' || id::text)) FROM base"))
-    if work:
-        _count_params.append(work[:300])
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(sql, *params)
         total_matched = await conn.fetchval(count_sql, *_count_params)
+        rows=[r for r in rows if not r['_is_bot'] or not CSAM_RX.search(r['_bot_safety'] or '')]
 
     def _qs(**overrides) -> str:
         defaults = {"q": q, "cat": cat, "view": view if view != "grid" else None,
@@ -16466,7 +16889,10 @@ async def page_downloads(tab: str = "players", q: Optional[str] = None,
     # signed out: what is already saved from public channels can still be
     # opened; nothing can be fetched, paused or removed
     ro = not _signed_in()
-    tab = "archive" if tab == "archive" else "grabs" if (tab == "grabs" and not ro) else "players"
+    async with db_pool.acquire() as conn:
+        debrid_enabled, debrid_rows = await debrid_downloads.load(conn)
+    tab = ("debrid" if tab == "debrid" and debrid_enabled else
+           "archive" if tab == "archive" else "grabs" if (tab == "grabs" and not ro) else "players")
     # (the Internet Archive needs no account: its tab is there signed in or not)
     ar_html, ar_busy = await _archive_activity()
     page_size = max(10, min(limit, 200))
@@ -16491,6 +16917,39 @@ async def page_downloads(tab: str = "players", q: Optional[str] = None,
                LEFT JOIN messages m ON m.id = r.primary_msg_id
                WHERE d.status IN ('completed','failed','cancelled')
                ORDER BY d.finished_at DESC NULLS LAST LIMIT 100""")
+
+        bot_downloads = await conn.fetch('''SELECT r.id,r.source_title,r.file_name,r.file_size,r.download_state,r.local_path,
+                r.download_updated_at,j.state AS job_state,j.bytes_done,j.requested_at,j.finished_at
+            FROM bot_media_requests r LEFT JOIN bot_arr_jobs j ON j.request_id=r.id AND j.account_id=r.account_id AND NOT j.hidden
+            WHERE r.account_id=$1 AND (r.download_state IN ('pending','downloading','ready')
+                OR j.state IN ('pending','downloading','completed'))
+            ORDER BY COALESCE(j.requested_at,r.download_updated_at) DESC NULLS LAST LIMIT 100''', _me_id() or 0) if not ro else []
+
+    def _render_bot_downloads(grabs=False):
+        rows = [r for r in bot_downloads if bool(r['job_state']) == grabs]
+        if not rows:
+            return ''
+        items = []
+        for r in rows:
+            state = r['job_state'] if grabs else r['download_state']
+            if not grabs and state == 'ready' and not _bot_media_api._managed_file('/downloads',r['local_path']):
+                continue
+            label = {'pending': 'pending', 'downloading': 'downloading', 'completed': 'completed', 'ready': 'completed'}.get(state)
+            if not label:
+                continue
+            name = html.escape(r['source_title'] or r['file_name'] or _t('(no name)'))
+            if not grabs and state == 'ready':
+                name = f'<a href="/bot-media/watch/{r["id"]}" style="color:inherit;text-decoration:none">{name}</a>'
+            size = _fmt_size(r['file_size']) or ''
+            progress = ''
+            if grabs and state == 'downloading' and r['file_size']:
+                pct = min(100, max(0, round((r['bytes_done'] or 0)*100/r['file_size'], 1)))
+                progress = f' · {pct}%'
+            items.append(f'<div class="dl-item"><div class="icon">🤖</div><div class="info"><div class="name">{name}</div>'
+                         f'<div class="meta"><span class="pill muted">{_t(label)}</span> · {size}{progress}</div></div>'
+                         '<div class="right"></div></div>')
+        return (f'<h2 class="section">{_t("Bot downloads")} <span class="count">{len(items)}</span></h2>'
+                f'<div class="dl-list">{"".join(items)}</div>') if items else ''
 
     fetches = [] if ro else await _player_fetches()
     saved = (await _player_saved(q, kind, sort, fav, page_size, page_offset)
@@ -16765,8 +17224,11 @@ async def page_downloads(tab: str = "players", q: Optional[str] = None,
     # Auto-refresh while any download is in flight, so progress bar updates
     # without manual reload. Stops refreshing when queue empties.
     refresh_js = ('<script>setTimeout(()=>location.reload(),5000)</script>'
-                  if ((tab == "archive" and ar_busy) or (tab == "grabs" and active) or
-                      (tab == "players" and any(f["state"] != "stopped" for f in fetches)
+                  if ((tab == "debrid" and any(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) or
+                      (tab == "archive" and ar_busy) or (tab == "grabs" and (active or any(
+                      r['job_state'] in ('pending','downloading') for r in bot_downloads))) or
+                      (tab == "players" and (any(f["state"] != "stopped" for f in fetches) or
+                       any(r['download_state'] in ('pending','downloading') for r in bot_downloads))
                        and not page_offset and not q)) else '')
     ctrl_js = _fill('''<script>
 function dlAct(id, action){
@@ -16803,26 +17265,32 @@ function dlAct(id, action){
         style = ("border-bottom:2px solid var(--accent);color:var(--accent-hi);font-weight:600;"
                  if on else "border-bottom:2px solid transparent;color:var(--muted);")
         href = "/downloads" if key == "players" else f"/downloads?tab={key}"
-        return (f'<a href="{href}" style="{style}padding:8px 4px;margin-right:22px;'
+        return (f'<a href="{href}" style="{style}padding:8px 4px;margin-right:22px;white-space:nowrap;flex:0 0 auto;'
                 f'text-decoration:none;font-size:15px">{label}'
                 + (f' <span style="font-size:12px;opacity:.7">{n}</span>' if n else '') + '</a>')
-    tabs = ('<div style="display:flex;border-bottom:1px solid var(--border);margin-bottom:20px">'
+    tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
             + _tab("players", _t("Opened in players"), len(fetches))
+            + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
             + _tab("grabs", _t("Grabs (Sonarr · Radarr · Grab button)"), len(active))
             + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>')
     if ro:
-        tabs = ('<div style="display:flex;border-bottom:1px solid var(--border);margin-bottom:20px">'
-                + _tab("players", _t("Opened in players"), len(fetches)) + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>'
-                '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;'
+        tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
+                + _tab("players", _t("Opened in players"), len(fetches))
+                + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
+                + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>'
+                + ('' if tab == 'debrid' else '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;'
                 'padding:12px 16px;margin-bottom:20px;color:var(--muted);font-size:14px">'
                 + _dl_html(_t("Not signed in: files already saved from public channels can be opened and downloaded. {a}Sign in to Telegram{b} to fetch more or to remove any.", a="\x01", b="\x02"),
-                           '<a href="/login">', '</a>') + '</div>')
-    if tab == "archive":
+                           '<a href="/login">', '</a>') + '</div>'))
+    if tab == "debrid":
+        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{len(debrid_rows)}</span></h2>{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{refresh_js}'
+    elif tab == "archive":
         body = f'{dl_css}{tabs}{ar_html}{refresh_js}'
     elif tab == "players":
-        body = f'{dl_css}{tabs}{_fetch_js}{_render_fetches()}{_render_saved()}{refresh_js}'
+        body = f'{dl_css}{tabs}{_fetch_js}{_render_fetches()}{_render_bot_downloads()}{_render_saved()}{refresh_js}'
     else:
         body = (f'{dl_css}{tabs}'
+                f'{_render_bot_downloads(grabs=True)}'
                 f'<h2 class="section">{_t("Queue")} <span class="count">{len(active)}</span></h2>'
                 f'{_render(active, show_finished=False)}'
                 f'<h2 class="section">{_t("History")} <span class="count">{_t("last {n}", n=100)}</span></h2>'
@@ -16837,21 +17305,47 @@ function dlAct(id, action){
 # ════════════════════════════════════════════════════════════════════
 @app.get("/search", response_class=HTMLResponse)
 async def page_search(q: Optional[str] = None,
-                      scope: Optional[str] = None):
+                      scope: Optional[str] = None, after: int = 0):
     if not _signed_in():
         async with db_pool.acquire() as conn:
             if not await conn.fetchval("SELECT 1 FROM channels LIMIT 1"):
                 return RedirectResponse("/")
-    scope = scope if scope in ("releases", "messages", "channels") else "releases"
+    scope = scope if scope in ("releases", "messages", "channels", "bots") else "releases"
     nsfw_on = await _is_nsfw_enabled()
     # what may be shown: never the hard-blocked, adult only when switched on
-    gate = ("COALESCE(c.audience, 'sfw') <> 'blocked_csam'"
-            + _aud_sql(await _aud_default()) + _pub())
+    audience_default = await _aud_default()
+    gate = ("COALESCE(c.audience, 'sfw') <> 'blocked_csam' AND " + _channel_visible('c')
+            + _aud_sql(audience_default) + _pub())
     results_html, elapsed_ms, found = "", 0, 0
+    bot_after = max(0,min(after,2**63-1))
+    bot_next = bot_after
     if q:
         t0 = time.time()
         my_dc = await _get_my_dc()
-        if scope == "messages":
+        if scope == "bots":
+            import bot_media_api
+            if bot_after==0 and _me_id():
+                try:
+                    import bot_target_queue
+                    if bot_target_queue.valid_query(q):
+                        async with db_pool.acquire() as conn:
+                            await asyncio.wait_for(bot_target_queue.enqueue(conn,_me_id(),q),timeout=2)
+                except Exception as error:
+                    log.info('[bot-target-search] enqueue deferred: %s',type(error).__name__)
+            try:
+                items, bot_next = await bot_media_api.search(db_pool, UPDATE_REGISTRY_URL, _me_id(), q, bot_after,
+                    audience_default, re.compile(ADULT_TITLE_RX, re.I), CSAM_RX)
+            except Exception:
+                items = []
+            found = len(items)
+            rows = []
+            for item in items:
+                rows.append(f'<div class="ls-row bot-result"><div class="ls-main"><div class="ls-title">'
+                    f'{html.escape(item["title"])}</div><div class="ls-sub">@{html.escape(item["username"])}</div></div>'
+                    f'<div class="ls-act"><button class="abtn bot-open" data-bot="{item["bot_id"]}" '
+                    f'data-start="{html.escape(item["start"],quote=True)}">{_t("Open")}</button></div></div>')
+            results_html = f'<div class="ls">{"".join(rows)}</div>' if rows else ""
+        elif scope == "messages":
             res = await meili_search("messages", q, limit=150)
             ids = [h["id"] for h in res.get("hits", [])]
             rows = []
@@ -16947,6 +17441,9 @@ async def page_search(q: Optional[str] = None,
                         f'<div>{_t("Search everything tgarr has indexed.")}</div>'
                         f'<div style="margin-top:8px;font-size:13px">{_t("Films and episodes by title · any file by its name · channels by name or @username.")}</div></div>')
 
+    if scope == 'bots' and q and bot_next > bot_after:
+        results_html += f'<div style="margin-top:18px"><a class="abtn" href="/search?q={_q(q)}&amp;scope=bots&amp;after={bot_next}">{_t("Next")}</a></div>'
+
     def tab(name, label):
         on = scope == name
         style = ("border-bottom:2px solid var(--accent);color:var(--accent-hi);font-weight:600;"
@@ -16964,9 +17461,36 @@ async def page_search(q: Optional[str] = None,
         f'<button type="submit" style="padding:0 22px">{_t("Search")}</button></form>'
         '<div style="display:flex;align-items:flex-end;border-bottom:1px solid var(--border);margin-bottom:20px">'
         + tab("releases", _t("Films & episodes")) + tab("messages", _t("All files")) + tab("channels", _t("Channels"))
+        + tab("bots", _t("Bots"))
         + (f'<span style="margin-left:auto;font-size:11px;color:var(--muted);padding-bottom:10px">'
            f'{elapsed_ms} ms</span>' if q else '')
-        + f'</div>{results_html}')
+        + f'</div>{results_html}'
+        + ('''<script>
+document.querySelectorAll('.bot-open').forEach(button => button.addEventListener('click', async () => {
+  button.disabled = true;
+  const row = button.closest('.bot-result');
+  try {
+    const response = await fetch('/api/bot-media/resolve', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({bot_id:Number(button.dataset.bot),start:button.dataset.start,query:BOT_QUERY,after:BOT_AFTER})});
+    if (!response.ok) { row.remove(); return; }
+    const job = await response.json();
+    for (let n=0; n<7200; n++) {
+      const status = await fetch('/api/bot-media/' + job.id, {cache:'no-store'});
+      if (!status.ok) { row.remove(); return; }
+      const state = (await status.json()).state;
+      if (state === 'skipped') { row.remove(); return; }
+      if (state === 'resolved') {
+        const start = await fetch('/api/bot-media/' + job.id + '/download', {method:'POST'});
+        if (!start.ok) { row.remove(); return; }
+      }
+      if (state === 'ready') { location.href = '/bot-media/' + job.id; return; }
+      await fetch('/api/bot-media/' + job.id + '/ping', {method:'POST'});
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    row.remove();
+  } catch (_) { row.remove(); }
+}));
+</script>'''.replace('BOT_QUERY',_js_str(q or '')).replace('BOT_AFTER',str(bot_after)) if scope == 'bots' and q else ''))
     return HTMLResponse(_layout("Search", "/search", body, top_actions_html=""))
 
 
@@ -17335,6 +17859,12 @@ function pkSave(){{ fetch("/api/settings/private_keep_days", {{method: "POST", h
 </script>
 <h2 class="section">{_t("Other sources")}</h2>
 <div class="dl-list">
+  <div class="dl-item">
+    <div class="icon">&#11015;</div>
+    <div class="info"><div class="name">Debrid</div>
+      <div class="meta">{_t("Download releases from your indexer through your Real-Debrid account.")}</div></div>
+    <div class="right"><a class="btn" href="/settings/debrid">{_t("Set up")}</a></div>
+  </div>
   <div class="dl-item">
     <div class="icon">📰</div>
     <div class="info">
@@ -17870,6 +18400,38 @@ def _item_xml(r, base_url: str, apikey: str, my_dc=None) -> str:
     )
 
 
+def _bot_offered_title(r):
+    offered=_rewrite_release_title_sync(r)
+    # The bot's explicit TV format is not understood by Sonarr's title
+    # parser. Preserve configured aliases, otherwise supply a standard episode
+    # name only when the verified metadata agrees with the source title.
+    raw=r['name'] or ''
+    match=re.fullmatch(r'(.+?)\s+(\d{1,3})\s+电视剧\s*',raw)
+    if (offered==raw and r['category']=='tv' and match and type(r['season']) is int
+            and type(r['episode']) is int and r['season']>0 and r['episode']>0
+            and int(match.group(2))==r['episode']):
+        series=re.sub(r'\s+','.',match.group(1).strip())
+        offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"
+    return offered
+
+
+def _bot_item_xml(r,base_url,apikey):
+    guid=r['guid']; link=f'{base_url}/newznab/api?t=get&id={guid}&apikey={apikey}'
+    url=html.escape(link,quote=True); offered=_bot_offered_title(r)
+    title=html.escape(offered)
+    size=r['size_bytes'] or 0; category=_category_id(r)
+    posted=r['posted_at'].strftime('%a, %d %b %Y %H:%M:%S +0000') if r['posted_at'] else 'Thu, 01 Jan 1970 00:00:00 +0000'
+    episode_attrs=''
+    if r['category']=='tv' and type(r['season']) is int and type(r['episode']) is int and r['season']>0 and r['episode']>0:
+        episode_attrs=(f'<newznab:attr name="season" value="{r["season"]}"/>'
+                       f'<newznab:attr name="episode" value="{r["episode"]}"/>')
+    return (f'<item><title>{title}</title><guid isPermaLink="false">{guid}</guid><link>{url}</link>'
+            f'<pubDate>{posted}</pubDate><category>{category}</category><size>{size}</size>'
+            f'<enclosure url="{url}" length="{size}" type="application/x-nzb"/>'
+            f'<newznab:attr name="category" value="{category}"/><newznab:attr name="size" value="{size}"/>'
+            f'<newznab:attr name="guid" value="{guid}"/>{episode_attrs}</item>')
+
+
 def _newznab_error(code: int, desc: str, status: int = 200) -> Response:
     """Newznab-style error document (the *arrs expect XML, not plain text)."""
     return Response(
@@ -17946,7 +18508,7 @@ async def newznab_api(
                 media_type="application/xml")
         q = canonical
 
-    where_parts = ["r.primary_msg_id IS NOT NULL"]       # (a grabbed Archive film has a release row and no message)
+    where_parts = ["r.primary_msg_id IS NOT NULL", _channel_visible('c')]       # (a grabbed Archive film has a release row and no message)
     params = []
 
     if q:
@@ -18010,21 +18572,71 @@ async def newznab_api(
     # release picker prefers fast downloads. Same content uploaded to multiple
     # channels/DCs naturally surfaces as multiple candidates (we don't dedup
     # by file_unique_id — each is a valid alternative source).
-    sql = (f"SELECT r.id, r.guid, r.name, r.category, r.season, r.episode, "
-          f"r.quality, r.source, r.codec, r.size_bytes, r.posted_at, "
-          f"r.movie_year, m.file_dc, count(*) OVER() AS _total "
-          f"FROM releases r LEFT JOIN messages m ON m.id = r.primary_msg_id "
-          f"LEFT JOIN channels c ON c.id = m.channel_id "
-          f"WHERE {' AND '.join(where_parts)} "
-          # RSS sync (no query) is newest first and nothing else: ranking same-DC releases first kept new
-          # releases from other DCs off the first page, so Sonarr never saw them (QA #55). r.id breaks ties so
-          # pages do not repeat (#77).
-          + ("ORDER BY " if rss else f"ORDER BY (CASE WHEN m.file_dc = ${len(params)+1} THEN 0 ELSE 1 END), ")
-          + "r.posted_at DESC NULLS LAST, r.id DESC "
-          # a season search filters in Python after the query: it reads every match, then pages (QA #57)
-          + ("LIMIT 2000" if by_season else f"LIMIT {limit_val} OFFSET {max(0, offset)}"))
+    verified_bot=("(br.state='ready' AND br.file_unique_id IS NOT NULL AND br.media_verified_at>now()-interval '45 days' "
+               "AND bb.health_generation=br.verified_bot_generation AND (EXISTS(SELECT 1 FROM bot_index_resources bx JOIN bot_index_origins bo "
+               "ON bo.bot_id=bx.bot_id AND bo.start_payload=bx.start_payload JOIN bot_index_public_sources bs "
+               "ON bs.bot_id=bo.bot_id AND bs.chat_id=bo.chat_id AND bs.sender_id=bo.sender_id "
+               "WHERE bx.bot_id=br.bot_id AND bx.start_payload=br.start_payload AND bx.health<>'dead' "
+               "AND bo.chat_id=br.verified_chat_id AND bo.sender_id=br.verified_sender_id "
+               "AND bo.message_id=br.verified_message_id AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + "))")
+    candidate_enabled=os.getenv('TGARR_BOT_ARR_CANDIDATES','').lower() in ('1','true','yes')
+    if candidate_enabled and q and t=='tvsearch' and _me_id():
+        for variant in _expand_inbound_query(q)[:3]:
+            try:
+                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,
+                    'any' if _nz_nsfw else 'sfw',re.compile(ADULT_TITLE_RX,re.I),CSAM_RX),timeout=2)
+            except Exception as error:
+                log.info('[bot-candidate-search] local preparation deferred: %s',type(error).__name__)
+    candidate_bot=("(br.state IN ('skipped','pending','running') AND br.file_unique_id IS NULL AND br.release_category='tv' "
+        "AND br.release_season>0 AND br.release_episode>0 AND (" + bot_direct_local.candidate_sql('br',False) + " OR "
+        + bot_direct_local.mirror_candidate_sql('br') + " OR ("
+        + bot_direct_local.public_candidate_sql('br') + " AND EXISTS(SELECT 1 FROM bot_index_resources cx WHERE cx.bot_id=br.bot_id "
+        "AND cx.start_payload=br.start_payload AND cx.title=br.source_title AND cx.health<>'dead'))))")
+    bot_where=["br.release_guid IS NOT NULL", "bb.verified", "bb.health='live'",
+               '('+verified_bot+(' OR '+candidate_bot if candidate_enabled and q and t=='tvsearch' else '')+')']
+    params.append(_me_id() or 0); bot_where.append(f'br.account_id=${len(params)}')
+    if q:
+        groups=[]
+        for variant in _expand_inbound_query(q):
+            words=[]
+            for word in variant.split():
+                params.append(f'%{word}%'); n=len(params)
+                words.append(f'(br.source_title ILIKE ${n} OR br.file_name ILIKE ${n})')
+            if words: groups.append('('+' AND '.join(words)+')')
+        if groups: bot_where.append('('+' OR '.join(groups)+')')
+    if t=='tvsearch':
+        bot_where.append("br.release_category='tv'")
+        if ep is not None:
+            params.append(ep); bot_where.append(f'br.release_episode=${len(params)}')
+    elif t=='movie': bot_where.append("br.release_category='movie'")
+    else:
+        cf=_cats_to_filter(cat) or (True,True,False)
+        allowed=[x for x,on in zip(('movie','tv'),cf[:2]) if on]
+        conditions=["br.release_category IN ("+','.join("'"+x+"'" for x in allowed)+")"] if allowed else []
+        if cf[2]: conditions.append("(br.release_category IS NULL OR br.release_category NOT IN ('movie','tv'))")
+        bot_where.append('('+' OR '.join(conditions or ['false'])+')')
+    if not _nz_nsfw:
+        params.append(ADULT_RX); n=len(params)
+        bot_where.append("COALESCE(bb.audience,'sfw') NOT IN ('nsfw','blocked_csam') AND br.source_audience<>'nsfw'")
+        bot_where.append(f"br.source_title !~* ${n} AND COALESCE(br.file_name,'') !~* ${n} AND bb.username !~* ${n} AND bb.title !~* ${n}")
+    channel_sql=(f"SELECT r.id,r.guid::text AS guid,r.name,r.category,r.season,r.episode,r.quality,r.source,r.codec,"
+                 f"r.size_bytes,r.posted_at,r.movie_year,m.file_dc,false AS _is_bot,NULL::text AS _bot_safety "
+                 f"FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id "
+                 f"LEFT JOIN channels c ON c.id=m.channel_id WHERE {' AND '.join(where_parts)}")
+    bot_sql=("SELECT br.id,br.release_guid AS guid,br.source_title AS name,br.release_category AS category,"
+             "br.release_season AS season,br.release_episode AS episode,br.release_quality AS quality,"
+             "NULL::text AS source,NULL::text AS codec,br.file_size AS size_bytes,COALESCE(br.media_verified_at,br.created_at) AS posted_at,"
+             "br.release_year AS movie_year,NULL::integer AS file_dc,true AS _is_bot,"
+             "concat_ws(' ',br.source_title,br.file_name,bb.username,bb.title) AS _bot_safety "
+             "FROM bot_media_requests br JOIN bot_index_bots bb ON bb.bot_id=br.bot_id "
+             "JOIN bot_index_subscriptions sub ON sub.bot_id=br.bot_id AND sub.account_id=br.account_id "
+             "WHERE "+' AND '.join(bot_where))
+    order="ORDER BY "
     if not rss:
-        params.append(_release_my_dc or -1)
+        params.append(_release_my_dc or -1); order+=f'(CASE WHEN file_dc=${len(params)} THEN 0 ELSE 1 END), '
+    order+='posted_at DESC NULLS LAST,_is_bot,id DESC '
+    sql=('SELECT combined.*,count(*) OVER() AS _total FROM ('+channel_sql+' UNION ALL '+bot_sql+') combined '
+         +order+('LIMIT 2000' if by_season else f'LIMIT {limit_val} OFFSET {max(0,offset)}'))
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(sql, *params)
 
@@ -18033,8 +18645,22 @@ async def newznab_api(
         rows = [r for r in rows if _offered_season(r) == season]
         total = len(rows)
         rows = rows[max(0, offset):max(0, offset) + limit_val]
-    items = "\n".join(_item_xml(r, base_url, apikey or "tgarr",
-                                 my_dc=_release_my_dc) for r in rows)
+    rows=[r for r in rows if not r['_is_bot'] or not CSAM_RX.search(r['_bot_safety'] or '')]
+    if q and t in ('tvsearch','movie') and max(0,offset)==0 and _me_id():
+        # A cached hit must not prevent discovery of the remaining pages.
+        # Results stay local and become visible only after verification.
+        variants=_expand_inbound_query(q)
+        variants=sorted(variants,key=lambda value:(not bool(re.search(r'[\u3400-\u9fff]',value)),len(value)))
+        term=re.sub(r'\s*第\s*\d{1,4}\s*[集话話期]\s*$','',variants[0]).strip() if variants else q
+        try:
+            import bot_target_queue
+            if bot_target_queue.valid_query(term):
+                async with db_pool.acquire() as conn:
+                    await asyncio.wait_for(bot_target_queue.enqueue(conn,_me_id(),term),timeout=2)
+        except Exception as error:
+            log.info('[bot-target-search] enqueue deferred: %s',type(error).__name__)
+    items = "\n".join(_bot_item_xml(r,base_url,apikey or 'tgarr') if r['_is_bot'] else
+                      _item_xml(r,base_url,apikey or "tgarr",my_dc=_release_my_dc) for r in rows)
     if q and max(0, offset) == 0 and (t == "movie" or (t == "search" and (_cats_to_filter(cat) or (True, True, False))[0])):
         try:                                   # films the Internet Archive has under this title
             extra = await asyncio.wait_for(_archive_for_arr(q), timeout=25)
@@ -18051,11 +18677,38 @@ async def newznab_api(
     )
 
 
+async def _bot_lookup(guid,adult):
+    rows=await bot_release_catalog.list_verified(db_pool,_me_id(),guid=guid,audience='any' if adult else 'sfw',
+                                                  adult_regex=ADULT_TITLE_RX,blocked_regex=CSAM_RX,limit=1)
+    if rows: return rows[0]
+    if os.getenv('TGARR_BOT_ARR_CANDIDATES','').lower() in ('1','true','yes'):
+        return await bot_candidate_catalog.lookup(db_pool,_me_id(),guid,'any' if adult else 'sfw',
+            re.compile(ADULT_TITLE_RX,re.I),CSAM_RX)
+    return None
+
+
+async def _bot_arr_lookup(guid):
+    async with db_pool.acquire() as conn:
+        adult=(await conn.fetchval("SELECT value FROM config WHERE key='newznab_nsfw'") or '').lower()=='true'
+    return await _bot_lookup(guid,adult)
+
+
+def _bot_stub_nzb(row):
+    guid=row['guid']
+    stub=(f'<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">'
+          f'<file poster="tgarr" date="{int(time.time())}" subject="{html.escape(row["name"],quote=True)}">'
+          f'<groups><group>alt.binaries.tgarr</group></groups><segments>'
+          f'<segment bytes="1" number="1">tgarr-{guid}</segment></segments></file></nzb>')
+    return Response(stub,media_type='application/x-nzb',headers={'Content-Disposition':f'attachment; filename="tgarr-{guid}.nzb"'})
+
+
 async def _handle_grab(guid: Optional[str]) -> Response:
     if not guid:
         return _newznab_error(200, "Missing parameter (id)", 400)
     if not _GUID_RX.fullmatch(guid):
         return _newznab_error(300, "No such item", 404)
+    bot=await _bot_arr_lookup(guid)
+    if bot: return _bot_stub_nzb(bot)
     async with db_pool.acquire() as conn:
         rel = await conn.fetchrow(
             "SELECT id, name FROM releases WHERE guid = $1", guid) or await _archive_release(conn, guid)
@@ -18182,6 +18835,11 @@ async def _sab_queue():
                FROM downloads d JOIN releases r ON r.id = d.release_id
                WHERE d.status IN ('pending','downloading')
                ORDER BY d.requested_at""")
+        bot_jobs = await conn.fetch('''SELECT j.state,j.category,j.release_guid,j.bytes_done,r.source_title,r.file_size,
+                r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
+            FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
+            WHERE j.account_id=$1 AND j.state IN ('pending','downloading') ORDER BY j.requested_at''',_me_id() or 0)
+    if bot_jobs: await _refresh_series_aliases()
     slots = []
     total_kbps = 0
     total_mbleft = 0.0
@@ -18214,6 +18872,17 @@ async def _sab_queue():
         if r["status"] == "downloading":
             total_kbps += kbps
             total_mbleft += left_b / 1048576
+    for r in bot_jobs:
+        size=r['file_size'] or 0; done=r['bytes_done'] or 0; left=max(0,size-done)
+        offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
+            'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
+        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'filename':offered,
+            'cat':r['category'] or 'tv','status':'Downloading' if r['state']=='downloading' else 'Queued',
+            'mb':f'{size/1048576:.1f}','mbleft':f'{left/1048576:.1f}',
+            'percentage':str(int(done*100/size) if size else 0),'size':f'{size/1048576:.1f} MB',
+            'sizeleft':f'{left/1048576:.1f} MB','timeleft':'0:00:00','priority':'Normal',
+            'script':'None','msgid':'','index':len(slots)})
+        total_mbleft+=left/1048576
     total_eta = (f"{int(total_mbleft*1024/max(total_kbps,1))//3600}:00:00"
                  if total_kbps else "0:00:00")
     return {"queue": {
@@ -18258,6 +18927,12 @@ async def _sab_history():
                -- were never imported.
                ORDER BY h.finished_at DESC NULLS LAST, h.id DESC
                LIMIT 200""")
+        bot_jobs=await conn.fetch('''SELECT j.request_id,j.state,j.output_path,j.finished_at,j.release_guid,j.category,
+            r.source_title,r.file_size,r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
+            FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
+            WHERE j.account_id=$1 AND j.state IN ('completed','failed') AND NOT j.hidden
+            ORDER BY j.finished_at DESC NULLS LAST LIMIT 200''',_me_id() or 0)
+    if bot_jobs: await _refresh_series_aliases()
     slots = []
     for r in rows:
         size_mb = (r["size_bytes"] or 0) / 1048576
@@ -18280,6 +18955,16 @@ async def _sab_history():
             "report": "", "pp": "3", "script": "None", "url": "",
             "id": str(r["id"]),
         })
+    for r in bot_jobs:
+        size=r['file_size'] or 0
+        offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
+            'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
+        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'name':offered,
+            'category':r['category'] or 'tv','storage':os.path.dirname(r['output_path']) if r['output_path'] else '/downloads/tgarr',
+            'status':'Completed' if r['state']=='completed' else 'Failed','size':f'{size/1048576:.1f} MB',
+            'bytes':size,'completed':int(r['finished_at'].timestamp()) if r['finished_at'] else 0,
+            'fail_message':'','action_line':'','show_details':'True','script_log':'','report':'','pp':'3',
+            'script':'None','url':'','id':str(r['request_id'])})
     return {"history": {
         "noofslots": len(slots), "slots": slots,
         "total_size": "0 B", "month_size": "0 B", "week_size": "0 B", "day_size": "0 B",
@@ -18297,6 +18982,12 @@ async def _sab_addurl(url: str, nzbname: Optional[str], cat: Optional[str]):
     if not guid or not _GUID_RX.fullmatch(guid):
         return {"status": False, "error": "no guid in url"}
     sab_cat = (cat or "").strip()[:40] or None
+    bot=await _bot_arr_lookup(guid)
+    if bot:
+        async with db_pool.acquire() as conn:
+            queued=await bot_arr.enqueue(conn,_me_id(),bot['id'],guid,sab_cat,
+                                         allow_unresolved=bool(bot.get('candidate',False)))
+        if queued: return {"status": True, "nzo_ids": [f"tgarr-{guid}"]}
     async with db_pool.acquire() as conn:
         rel = await conn.fetchrow("SELECT id FROM releases WHERE guid = $1", guid) or await _archive_release(conn, guid)
         if not rel:
@@ -18327,6 +19018,8 @@ async def _sab_history_delete(nzo_id: str):
             """UPDATE downloads SET sab_hidden = TRUE
                WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
                  AND status IN ('completed','failed')""", nzo_id[6:])
+        await conn.execute('''UPDATE bot_arr_jobs SET hidden=true WHERE release_guid=$1 AND account_id=$2
+                              AND state IN ('completed','failed')''',nzo_id[6:],_me_id() or 0)
     return {"status": True}
 
 
@@ -18339,4 +19032,16 @@ async def _sab_delete(nzo_id: str):
             """UPDATE downloads SET status='cancelled'
                WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
                  AND status IN ('pending','downloading')""", guid)
+        async with conn.transaction():
+            request_id=await conn.fetchval('''UPDATE bot_arr_jobs SET state='cancelled',finished_at=now()
+                WHERE release_guid=$1 AND account_id=$2 AND state IN ('pending','downloading') RETURNING request_id''',
+                guid,_me_id() or 0)
+            if request_id:
+                await conn.execute('''UPDATE bot_media_requests SET download_persistent=false,download_state='skipped'
+                    WHERE id=$1 AND account_id=$2''',request_id,_me_id() or 0)
     return {"status": True}
+
+
+import bot_media_api as _bot_media_api
+_bot_media_api.mount(app, lambda: db_pool, _me_id, lambda: UPDATE_REGISTRY_URL,
+                     _is_nsfw_enabled, ADULT_TITLE_RX, lambda: CSAM_RX,get_audience=_aud_default)

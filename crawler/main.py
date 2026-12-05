@@ -89,7 +89,7 @@ BACKFILL_LIMIT = int(os.environ.get("TG_BACKFILL_LIMIT", "5000"))
 PARSE_SCORE_MIN = float(os.environ.get("TG_PARSE_SCORE_MIN", "0.30"))
 DOWNLOAD_ROOT = os.environ.get("TG_DOWNLOAD_ROOT", "/downloads/tgarr")
 # Single source for the version this crawler reports to the registry.
-TGARR_VERSION = "0.5.19"
+TGARR_VERSION = "0.5.20"
 TGARR_UA = f"tgarr/{TGARR_VERSION} (+https://tgarr.me)"
 
 # ── adult (NSFW) classification ────────────────────────────────────────
@@ -213,6 +213,10 @@ _MTPROTO_BUDGETS = {
     "join_chat":         (3, 60),    # rare; TG hard-caps ~20/day
     "leave_chat":        (3, 60),
     "search_messages_count": (10, 60),
+    "search_messages":       (3, 60),  # bounded background bot history scans
+    "bot_start":             (1, 60),  # deep-link starts share a conservative account-wide pace
+    "bot_search":            (1, 60),  # explicitly authorized title search
+    "bot_callback":          (3, 60),  # bounded bot result pagination
     "default":           (30, 60),   # unclassified calls
 }
 _MTPROTO_CALL_LOG: dict = {}  # method → list[float] of recent call timestamps
@@ -226,11 +230,16 @@ _MTPROTO_CALL_LOG: dict = {}  # method → list[float] of recent call timestamps
 _MTPROTO_DAILY_MAX = {
     "join_chat":       int(os.environ.get("TGARR_JOIN_DAILY_MAX", "12")),
     "resolveUsername": int(os.environ.get("TGARR_RESOLVE_DAILY_MAX", "200")),
+    "search_messages": int(os.environ.get("TGARR_BOT_SEARCH_DAILY_MAX", "500")),
+    "bot_start": int(os.environ.get("TGARR_BOT_START_DAILY_MAX", "48")),
+    "bot_search": int(os.environ.get("TGARR_BOT_SEARCH_CHAT_DAILY_MAX", "12")),
+    "bot_callback": int(os.environ.get("TGARR_BOT_CALLBACK_DAILY_MAX", "60")),
     # Cross-DC authorizations (auth.ExportAuthorization). With cached media
     # sessions a healthy day needs a handful; this is the backstop.
     "exportAuthorization": int(os.environ.get("TGARR_EXPORT_AUTH_DAILY_MAX", "40")),
 }
 _MTPROTO_DAILY: dict = {}   # method → [utc_day:str, count:int]
+_MTPROTO_DAILY_LOCK = asyncio.Lock()
 # Who gets the allowance.
 #
 # Username lookups are the scarcest thing an account has (Telegram tolerates
@@ -296,6 +305,13 @@ def _secs_to_utc_midnight() -> float:
 
 
 async def _daily_budget_take(method_name: str, user: bool = True, who: str = "") -> bool:
+    # Loading and persisting counts must be serialized: simultaneous first
+    # calls must not each initialize an independent daily counter.
+    async with _MTPROTO_DAILY_LOCK:
+        return await _daily_budget_take_locked(method_name,user,who)
+
+
+async def _daily_budget_take_locked(method_name: str, user: bool = True, who: str = "") -> bool:
     """Consume one unit of today's allowance. False = none left FOR THIS
     CALLER: a background caller is refused once background work has used its
     share, while work a person is waiting on can still go ahead. Persisted,
@@ -393,7 +409,11 @@ async def _mtproto(method_name: str, coro_factory, wait: bool = True,
     who = sys._getframe(1).f_code.co_name
     if method_name == "resolveUsername" and username and await _username_cached(username):
         method_name = "get_chat"          # answered from the session: no lookup happens
+    daily_charged = False
+    charged_day = None
     while True:
+        if daily_charged and charged_day != _utc_day():
+            daily_charged = False
         # 1. Honor THIS method's halt (set by prior FloodWait on same method).
         now = time.time()
         halt_until = _MTPROTO_HALT_UNTIL.get(method_name, 0)
@@ -412,7 +432,7 @@ async def _mtproto(method_name: str, coro_factory, wait: bool = True,
         # user-click download path, so say so instead of hanging until
         # midnight. Username resolution is background-only: park the method
         # until the UTC day rolls over, exactly like a FloodWait halt.
-        if method_name in _MTPROTO_DAILY_MAX and not await _daily_budget_take(
+        if method_name in _MTPROTO_DAILY_MAX and not daily_charged and not await _daily_budget_take(
                 method_name, user=user, who=who):
             cap = _MTPROTO_DAILY_MAX[method_name]
             _spent = (_MTPROTO_DAILY.get(method_name) or ["", 0])[1] >= cap
@@ -439,6 +459,8 @@ async def _mtproto(method_name: str, coro_factory, wait: bool = True,
             log.warning("[mtproto-rl] %s daily budget (%d) spent — parked %dh%02dm",
                         method_name, cap, int(_park // 3600), int(_park % 3600 // 60))
             continue
+        daily_charged = True
+        charged_day = _utc_day()
         # 2. Per-method token bucket.
         limit, window = _MTPROTO_BUDGETS.get(method_name,
                                             _MTPROTO_BUDGETS["default"])
@@ -485,6 +507,10 @@ async def _note_flood(what: str, until: float) -> None:
         if db_pool is None:
             return
         async with db_pool.acquire() as conn:
+            await conn.execute('''INSERT INTO config (key,value) VALUES ($1,$2)
+                ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value
+                WHERE CASE WHEN config.value ~ '^[0-9]+$' THEN config.value::numeric ELSE 0 END
+                      < EXCLUDED.value::numeric''', 'mtproto_flood:'+what[:60],str(int(until)))
             await conn.execute(
                 """INSERT INTO config (key, value) VALUES ('tg_flood', $1)
                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
@@ -632,6 +658,7 @@ async def _mtproto_aiter(method_name: str, agen):
                 _MTPROTO_HALT_UNTIL[method_name] = until
         log.warning("[mtproto-rl] %s FloodWait %ds mid-iteration → halt this method",
                     method_name, fw_val)
+        await _note_flood(method_name, until)
         raise
 
 
@@ -821,19 +848,20 @@ async def _poll_without_account(row) -> bool:
     uname = row["username"]
     cid = row["id"]
     central = 0
-    # tgarr.me: the whole list once, then once a day only what was posted
-    # after the newest message already here
+    # Central is only a bounded supplement; Telegram remains the local index source.
     async with db_pool.acquire() as conn:
         st = await conn.fetchrow(
             """SELECT c.central_pulled_at IS NULL AS never,
-                      c.central_pulled_at < NOW() - INTERVAL '24 hours' AS due,
+                      c.central_pulled_at < NOW() - INTERVAL '7 days' AS due,
                       (SELECT max(tg_message_id) FROM messages m WHERE m.channel_id = c.id) AS newest
                FROM channels c WHERE c.id = $1""", cid)
     if st and (st["never"] or st["due"]):
-        central = await _rehydrate_channel(cid, row["tg_chat_id"], uname,
-                                           0 if st["never"] else int(st["newest"] or 0))
-        async with db_pool.acquire() as conn:
-            await conn.execute("UPDATE channels SET central_pulled_at = NOW() WHERE id = $1", cid)
+        pulled = await _rehydrate_channel(cid, row["tg_chat_id"], uname,
+                                          0 if st["never"] else int(st["newest"] or 0))
+        if pulled is not None:
+            central = pulled
+            async with db_pool.acquire() as conn:
+                await conn.execute("UPDATE channels SET central_pulled_at = NOW() WHERE id = $1", cid)
     state, new, info = await _web_read(row)
     async with db_pool.acquire() as conn:
         have = await conn.fetchval("SELECT count(*) FROM messages WHERE channel_id = $1", cid)
@@ -1562,11 +1590,18 @@ async def init_db() -> None:
         await conn.execute(
             "ALTER TABLE channels ADD COLUMN IF NOT EXISTS unfollowed_at TIMESTAMPTZ")
         await conn.execute(
+            "ALTER TABLE channels ADD COLUMN IF NOT EXISTS telegram_left_at TIMESTAMPTZ")
+        await conn.execute(
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS cleanup_confirmed_at TIMESTAMPTZ")
+        await conn.execute(
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS cleanup_confirmation TEXT")
+        await conn.execute(
             "ALTER TABLE channels ADD COLUMN IF NOT EXISTS deep_retry_after TIMESTAMPTZ")
         # HTTP first (see _poll_without_account)
         for _ddl in (
                 "ALTER TABLE channels ADD COLUMN IF NOT EXISTS handle_known BOOLEAN NOT NULL DEFAULT TRUE",
                 "ALTER TABLE channels ADD COLUMN IF NOT EXISTS web_preview BOOLEAN",
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS web_handle_attempt_at TIMESTAMPTZ",
                 "ALTER TABLE channels ADD COLUMN IF NOT EXISTS web_cursor BIGINT",
                 "ALTER TABLE channels ADD COLUMN IF NOT EXISTS web_done BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE channels ADD COLUMN IF NOT EXISTS central_pulled_at TIMESTAMPTZ",
@@ -2207,6 +2242,27 @@ async def ingest_message(msg: Message, live: bool = False) -> bool:
         # Only from PUBLIC channels: links people share in a private group or a
         # personal chat are not ours to forward to the registry.
         if caption and getattr(msg.chat, "username", None):
+            # Public bot names are hints only; they do not establish identity or capability.
+            # Index locally even when central contribution is disabled.
+            if not is_private:
+                try:
+                    import bot_links
+                    import bot_index
+                    names = bot_links.candidate_names_from_message(msg)
+                    if names:
+                        await bot_index.discover_names(conn, names)
+                    sender = getattr(msg, 'from_user', None)
+                    if getattr(sender, 'is_bot', False) and getattr(sender, 'username', None):
+                        hints = bot_links.candidate_entries_from_message(msg, {})
+                        if hints:
+                            await bot_index.remember_public_hints(
+                                conn, chat_id, msg.chat.username.lower(), sender.id,
+                                sender.username.lower(), msg_id, hints,posted_at=getattr(msg,'date',None))
+                            import bot_local_sources
+                            await bot_local_sources.observe(conn,CURRENT_USER_ID,chat_id,msg.chat.username.lower(),
+                                                            sender.id,sender.username.lower(),msg_id,hints,posted_at=getattr(msg,'date',None))
+                except Exception as e:
+                    log.debug("[bot-index] public name discovery deferred: %s", str(e)[:160])
             try:
                 mentions = _extract_mentions(caption)
                 invites = _extract_invites(caption)
@@ -2314,6 +2370,25 @@ async def ingest_message(msg: Message, live: bool = False) -> bool:
 
 @app.on_message()
 async def on_new_message(client: Client, msg: Message) -> None:
+    if (CURRENT_USER_ID and getattr(msg,'outgoing',False)
+            and getattr(getattr(getattr(msg,'chat',None),'type',None),'name',None)=='BOT'):
+        try:
+            import bot_manual_harvest
+            await bot_manual_harvest.observe_outgoing(db_pool,CURRENT_USER_ID,msg)
+        except Exception as error:
+            log.info('[bot-manual-harvest] observation deferred: %s',type(error).__name__)
+    elif (CURRENT_USER_ID and not getattr(msg,'outgoing',False)
+            and getattr(getattr(getattr(msg,'chat',None),'type',None),'name',None)=='BOT'):
+        try:
+            import bot_media_jobs
+            await bot_media_jobs.observe_late_reply(db_pool,CURRENT_USER_ID,msg)
+        except Exception as error:
+            log.info('[bot-media] late reply deferred: %s',type(error).__name__)
+        try:
+            import bot_manual_harvest
+            await bot_manual_harvest.observe_reply(db_pool,CURRENT_USER_ID,msg)
+        except Exception as error:
+            log.info('[bot-manual-harvest] reply deferred: %s',type(error).__name__)
     inserted = await ingest_message(msg, live=True)
     if inserted and msg.chat.type.name != "PRIVATE":
         media = msg.video or msg.document or msg.audio or msg.photo
@@ -2321,6 +2396,22 @@ async def on_new_message(client: Client, msg: Message) -> None:
         caption = (msg.caption or msg.text or "")[:80]
         log.info("[live] ch=%s msg=%s file=%s text=%s",
                  msg.chat.id, msg.id, file_info, caption)
+
+
+@app.on_edited_message()
+async def on_edited_bot_message(client: Client, msg: Message) -> None:
+    if (CURRENT_USER_ID and not getattr(msg,'outgoing',False)
+            and getattr(getattr(getattr(msg,'chat',None),'type',None),'name',None)=='BOT'):
+        try:
+            import bot_media_jobs
+            await bot_media_jobs.observe_late_reply(db_pool,CURRENT_USER_ID,msg)
+        except Exception as error:
+            log.info('[bot-media] edited late reply deferred: %s',type(error).__name__)
+        try:
+            import bot_manual_harvest
+            await bot_manual_harvest.observe_reply(db_pool,CURRENT_USER_ID,msg)
+        except Exception as error:
+            log.info('[bot-manual-harvest] edited reply deferred: %s',type(error).__name__)
 
 
 async def backfill_channel(chat_id: int, title: str, username: str | None = None) -> int:
@@ -3053,8 +3144,8 @@ FEDERATION_VALIDATOR_ENABLED = os.environ.get("TGARR_FEDERATION_VALIDATOR", "tru
 # only: the registry reads channel names from Telegram's public web preview
 # itself, so an install no longer spends its name lookups (about 200 a day)
 # on the federation. Looking at an invite link does not join anything.
-SEEDS_BATCH = int(os.environ.get("TGARR_SEEDS_BATCH", "3"))
-SEEDS_INTERVAL_SEC = int(os.environ.get("TGARR_SEEDS_INTERVAL_SEC", "3600"))  # 1h
+SEEDS_BATCH = max(1,min(20,int(os.environ.get("TGARR_SEEDS_BATCH", "3"))))
+SEEDS_INTERVAL_SEC = max(3600,int(os.environ.get("TGARR_SEEDS_INTERVAL_SEC", "21600")))  # 6h
 PER_SEED_DELAY_SEC = int(os.environ.get("TGARR_SEED_DELAY_SEC", "60"))  # 1 min/seed -> 1/min resolveUsername
 AUDIO_ROOT = "/downloads/audio"
 LIBRARY_ROOT = "/downloads/library"
@@ -3141,6 +3232,204 @@ async def guest_poller() -> None:
             await asyncio.sleep(30)
 
 
+async def bot_candidate_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_candidates_client
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_candidates_client.worker(db_pool, _central_post, limit, log)
+
+
+async def bot_directory_worker() -> None:
+    # Public directory sync does not need or use a Telegram session.
+    import bot_sync
+    await bot_sync.worker(db_pool, REGISTRY_URL, log)
+
+
+async def bot_pending_promotion_worker() -> None:
+    import bot_pending_promotion
+    await bot_pending_promotion.worker(db_pool, log)
+
+
+async def bot_resource_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_resource_report
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_resource_report.worker(db_pool, _central_post, limit, log)
+
+
+async def bot_source_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_source_report
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_source_report.worker(db_pool, _central_post, limit, log)
+
+
+async def bot_resource_verification_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_resource_verify
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_resource_verify.worker(db_pool, app, _mtproto, _central_post, limit, log)
+
+
+async def bot_bootstrap_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_bootstrap_report
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_bootstrap_report.worker(db_pool, _central_post, limit, log)
+
+
+async def bot_bootstrap_verification_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_bootstrap_verify
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_bootstrap_verify.worker(db_pool, app, _mtproto, _central_post, limit, log)
+
+
+async def bot_index_scan_worker() -> None:
+    import bot_scan_worker
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    # Unverified candidates remain local, so no center acknowledgement or
+    # lease can be required to finish this local historical scan.
+    await bot_scan_worker.worker(db_pool, app, _mtproto, _central_post, limit, CURRENT_USER_ID, log,
+                                 coordination=False)
+
+
+async def bot_target_search_worker() -> None:
+    import bot_target_search
+    await bot_target_search.worker(db_pool,app,_mtproto,CURRENT_USER_ID,log)
+
+
+async def bot_manual_harvest_worker() -> None:
+    import bot_manual_harvest
+    await bot_manual_harvest.worker(db_pool,app,_mtproto,CURRENT_USER_ID,log)
+
+
+async def bot_direct_search_worker() -> None:
+    import bot_direct_search
+    await bot_direct_search.worker(db_pool,app,_mtproto,CURRENT_USER_ID,log)
+
+
+async def bot_local_source_worker() -> None:
+    import bot_local_sources
+    await bot_local_sources.worker(db_pool,app,_mtproto,CURRENT_USER_ID,log)
+
+
+async def bot_origin_title_backfill_worker() -> None:
+    import bot_origin_backfill
+    await bot_origin_backfill.worker(db_pool,log)
+
+
+async def bot_seed_source_worker() -> None:
+    import bot_seed_sources
+    await bot_seed_sources.worker(db_pool,app,_mtproto,CURRENT_USER_ID,log)
+
+
+async def bot_media_request_worker() -> None:
+    import bot_media_jobs
+    await bot_media_jobs.worker(db_pool, app, _mtproto, CURRENT_USER_ID, log)
+
+
+async def bot_media_index_worker() -> None:
+    import bot_media_jobs
+    await bot_media_jobs.index_worker(db_pool, CURRENT_USER_ID, log)
+
+
+async def bot_media_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED: return
+    import bot_media_report
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_media_report.worker(db_pool, _central_post, limit, TGARR_VERSION, CURRENT_USER_ID, log)
+
+
+async def bot_media_download_worker() -> None:
+    import bot_media_download
+    await bot_media_download.worker(db_pool, app, _mtproto, CURRENT_USER_ID, log,
+                                    _pyrogram_transfer_guard, _pyrogram_transfer_empty)
+
+
+async def bot_known_identity_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED or not CURRENT_USER_ID:return
+    import bot_known_identity
+    import upload_budget
+    limit=upload_budget.daily_limit(os.environ.get('TGARR_BACKGROUND_UPLOAD_DAILY_BYTES'))
+    await bot_known_identity.worker(db_pool,_central_post,limit,CURRENT_USER_ID,log)
+
+
+async def bot_known_source_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED or not CURRENT_USER_ID:return
+    import bot_known_source
+    import upload_budget
+    limit=upload_budget.daily_limit(os.environ.get('TGARR_BACKGROUND_UPLOAD_DAILY_BYTES'))
+    await bot_known_source.worker(db_pool,_central_post,limit,CURRENT_USER_ID,log)
+
+
+async def bot_batch_report_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED or not CURRENT_USER_ID:return
+    import bot_batch_report
+    import upload_budget
+    limit=upload_budget.daily_limit(os.environ.get('TGARR_BACKGROUND_UPLOAD_DAILY_BYTES'))
+    await bot_batch_report.worker(db_pool,_central_post,limit,CURRENT_USER_ID,log)
+
+
+async def bot_identity_verification_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_identity_verify
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_identity_verify.worker(db_pool, app, _mtproto, _central_post, limit, log)
+
+
+async def bot_source_verification_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_source_verify
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_source_verify.worker(db_pool, app, _mtproto, _central_post, limit, log)
+
+
+async def bot_resource_health_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_resource_health
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_resource_health.worker(db_pool, app, _mtproto, _central_post, limit, log, account=CURRENT_USER_ID)
+
+
+async def bot_group_health_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_group_health_client
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_group_health_client.worker(db_pool, app, _mtproto, _central_post, limit, log, account=CURRENT_USER_ID)
+
+
+async def bot_identity_health_worker() -> None:
+    if not CONTRIBUTE_RESOURCES_ENABLED:
+        return
+    import bot_identity_health
+    import upload_budget
+    limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    await bot_identity_health.worker(db_pool, app, _mtproto, _central_post, limit, log, account=CURRENT_USER_ID)
+
+
 async def wait_for_session() -> None:
     """Block until the api container's login flow finishes signing in. Meanwhile the workers
     that need no account run (see above)."""
@@ -3153,7 +3442,7 @@ async def wait_for_session() -> None:
                    ON CONFLICT (key) DO NOTHING""")
     except Exception as e:
         log.debug("[guest] %s", e)
-    guests = [asyncio.create_task(f()) for f in (registry_puller, guest_poller, meili_sync_worker,
+    guests = [asyncio.create_task(f()) for f in (registry_puller, bot_directory_worker, bot_candidate_report_worker, bot_pending_promotion_worker, guest_poller, meili_sync_worker,
                                                  release_judge_worker, audience_classifier_worker)]
     try:
         await _wait_for_session()
@@ -3172,6 +3461,9 @@ async def _wait_for_session() -> None:
     log.info("[startup] session detected, continuing")
 
 
+_MEMBERSHIP_WAKE = asyncio.Event()
+
+
 async def on_raw_update(client, update, users, chats) -> None:
     """Pyrogram RawUpdateHandler: catch UpdateChannel for instant
     new-channel detection. MTProto pushes this when the user joins a
@@ -3180,6 +3472,9 @@ async def on_raw_update(client, update, users, chats) -> None:
     """
     if not isinstance(update, UpdateChannel):
         return
+    # UpdateChannel does not prove join or leave; wake a complete, guarded
+    # dialog reconciliation instead of guessing from the update alone.
+    _MEMBERSHIP_WAKE.set()
     raw_id = getattr(update, "channel_id", None)
     if not raw_id:
         return
@@ -3871,7 +4166,7 @@ async def _meili_delete(index: str, ids: list) -> None:
         log.debug("[meili] delete %s x%d failed: %s", index, len(ids), e)
 
 
-async def _drop_gone_messages(channel_id: int, msg_ids: list) -> int:
+async def _drop_gone_messages(channel_id: int, msg_ids: list, require_unfollowed: bool = False) -> int:
     """Remove index rows whose Telegram message no longer exists. Keeps rows
     that still have a file the user downloaded, and (via _purge_messages)
     anything with an active download. Returns rows deleted."""
@@ -3908,7 +4203,7 @@ async def _drop_gone_messages(channel_id: int, msg_ids: list) -> int:
             log.info("[stale] %d release(s) moved to another copy of the same file", len(moved))
         rel_ids = [r["id"] for r in await conn.fetch(
             "SELECT id FROM releases WHERE primary_msg_id = ANY($1::bigint[])", ids)]
-    n = await _purge_messages(channel_id, ids)
+    n = await _purge_messages(channel_id, ids, require_unfollowed=require_unfollowed)
     if n:
         await _meili_delete("messages", ids)
         await _meili_delete("releases", rel_ids)
@@ -4970,7 +5265,7 @@ SUBSCRIBE_BACKFILL_LIMIT = int(os.environ.get("TG_SUBSCRIBE_BACKFILL_LIMIT", "10
 
 # Registry pull cadence — deliberately slow to keep tgarr.me load sane at scale.
 # UUID-derived hour-of-day stagger means 100K instances spread evenly.
-REGISTRY_PULL_INTERVAL_SEC = int(os.environ.get("TGARR_REGISTRY_PULL_INTERVAL", "43200"))  # 12h
+REGISTRY_PULL_INTERVAL_SEC = max(60,int(os.environ.get("TGARR_REGISTRY_PULL_INTERVAL", "43200")))  # 12h
 REGISTRY_FULL_PULL_SEC = int(os.environ.get("TGARR_REGISTRY_FULL_PULL_SEC", str(7 * 86400)))
 REGISTRY_PULL_ENABLED = os.environ.get("TGARR_REGISTRY_PULL", "true").lower() == "true"
 
@@ -5018,10 +5313,19 @@ async def subscription_poller() -> None:
             if WEB_FIRST and uname and not row["handle_known"]:
                 try:
                     if await _poll_without_account(row):
-                        continue
-                    async with db_pool.acquire() as conn:
-                        central_only = bool(await conn.fetchval(
-                            "SELECT 1 FROM messages WHERE channel_id = $1 LIMIT 1", row["id"]))
+                        # A public preview covers only recent posts. Gradually
+                        # resolve a handle in the background so deep history is
+                        # eventually indexed, without spending a user quota.
+                        import web_handle_scheduler
+                        async with db_pool.acquire() as conn:
+                            resolve_due = bool(CURRENT_USER_ID) and await web_handle_scheduler.claim(conn, row["id"])
+                        if not resolve_due:
+                            continue
+                        central_only = True
+                    else:
+                        async with db_pool.acquire() as conn:
+                            central_only = bool(await conn.fetchval(
+                                "SELECT 1 FROM messages WHERE channel_id = $1 LIMIT 1", row["id"]))
                 except Exception as e:
                     log.warning("[web] @%s: %s - falling back to the account", uname, str(e)[:160])
             try:
@@ -5177,13 +5481,15 @@ async def subscription_poller() -> None:
                 was_purged = await conn.fetchval(
                     "SELECT purged_at FROM channels WHERE id=$1", row["id"])
             if was_purged:
-                restored = await _rehydrate_channel(
-                    row["id"], row["tg_chat_id"], uname)
+                # Rebuild from Telegram even when the optional central seed is
+                # unavailable or has exhausted its bandwidth allowance.
                 async with db_pool.acquire() as conn:
                     await conn.execute(
-                        "UPDATE channels SET purged_at=NULL WHERE id=$1", row["id"])
-                log.info("[subscribe] @%s rehydrated %d rows from central (was purged)",
-                         uname, restored)
+                        """UPDATE channels SET purged_at=NULL,backfilled=FALSE,deep_backfilled=FALSE,
+                           deep_oldest_tg_id=NULL,deep_last_run_at=NULL WHERE id=$1""", row["id"])
+                row = dict(row); row["backfilled"] = False
+                restored = await _rehydrate_channel(row["id"], row["tg_chat_id"], uname)
+                log.info("[subscribe] @%s Telegram backfill queued; verified seed rows=%s", uname, restored)
 
             # Backfill on first poll, then incremental on later polls.
             limit = SUBSCRIBE_BACKFILL_LIMIT if not row["backfilled"] else 200
@@ -5225,7 +5531,7 @@ SEED_VALIDATOR_INTERVAL = int(os.environ.get("TGARR_SEED_VALIDATOR_INTERVAL", "3
 _CSAM_RX = re.compile(
     r"\b(loli|lolicon|shota|shotacon|child\s*porn|kid\s*porn|"
     # Tightened: loose \bcp\d+|\bcp_ false-matched innocent names (cp1250, cp_2023)
-    r"pre[\s_-]*teen|under[\s_-]*age|cp\d{3,}|cp_(?:young|teen|kid|pthc|lolita|child))\b",
+    r"pre[\s_-]*teen|under[\s_-]*age|cp(?!125[0-8]\b)\d{3,}|cp_(?:young|teen|kid|pthc|lolita|child))\b",
     re.IGNORECASE)
 _NSFW_RX = re.compile(
     r"(porn|xxx|nsfw|adult|18\+|hentai|erotic|nude|naked|onlyfan|"
@@ -5409,9 +5715,8 @@ async def registry_puller() -> None:
     """Pull curated channel list from registry.tgarr.me into local `discovered` table.
 
     Thundering-herd safety:
-    - First-ever pull is deterministically offset by hash(instance_uuid) % 24h,
-      so 100K instances spread evenly across the day instead of stampeding
-      at boot.
+    - Existing installations use a persisted cadence and a deterministic
+      offset across the interval; new installations get an earlier first pull.
     - Subsequent pulls are every 12h by default (rare, since the registry
       doesn't change fast). Each tier may tune via env.
     - Each pull sends `since=<last_pulled_at>` so the server returns only
@@ -5426,17 +5731,15 @@ async def registry_puller() -> None:
         log.info("[pull] TGARR_REGISTRY_PULL=false — disabled")
         return
 
-    # Compute initial offset from instance UUID hash → even spread.
+    import registry_cadence
+    import central_response
     async with db_pool.acquire() as conn:
-        uuid_val = await conn.fetchval(
-            "SELECT value FROM config WHERE key='instance_uuid'") or "bootstrap"
-    initial_offset = (int(hashlib.sha256(uuid_val.encode()).hexdigest(), 16)
-                      % REGISTRY_PULL_INTERVAL_SEC)
-    log.info("[pull] registry puller — initial offset %ds (deterministic from UUID),"
-             " then every %ds", initial_offset, REGISTRY_PULL_INTERVAL_SEC)
-    # Wait initial offset but wake every 30s to honor /api/registry/pull-now
-    # force-trigger (otherwise admin would need to wait up to 1h).
-    initial_wait = min(initial_offset, 3600)
+        uuid_val = await conn.fetchval("SELECT value FROM config WHERE key='instance_uuid'") or "bootstrap"
+        last_check = await conn.fetchval("SELECT value FROM config WHERE key='registry_pull_checked_at'")
+        has_items = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM discovered)")
+    initial_wait = registry_cadence.initial_delay(uuid_val,REGISTRY_PULL_INTERVAL_SEC,last_check,bool(has_items),time.time())
+    log.info("[pull] registry puller: initial delay %ds, then every %ds",initial_wait,REGISTRY_PULL_INTERVAL_SEC)
+    # An explicit refresh can bypass the scheduled wait.
     waited = 0
     while waited < initial_wait:
         await asyncio.sleep(min(30, initial_wait - waited))
@@ -5473,7 +5776,51 @@ async def registry_puller() -> None:
                 _whole = not (_full_at or "").isdigit() or time.time() - int(_full_at) >= REGISTRY_FULL_PULL_SEC
                 if _whole:
                     _since = {}
+                snapshot_active = (await conn.fetchval(
+                    "SELECT value FROM config WHERE key='registry_snapshot_active'")) == 'true'
+                probe_done = bool(await conn.fetchval(
+                    "SELECT value FROM config WHERE key='registry_capability_probe_done'"))
+            if not snapshot_active and not has_items and not probe_done:
+                # A new install should not download thousands of rows merely to
+                # find out that the server supports bounded snapshots.
+                import central_download_budget
+                import registry_snapshot_fetch
+                probe = await registry_snapshot_fetch.probe(
+                    db_pool,REGISTRY_URL,TGARR_UA,
+                    central_download_budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES')))
+                if probe in ('supported','unsupported'):
+                    async with db_pool.acquire() as conn:
+                        await conn.execute("""INSERT INTO config(key,value) VALUES('registry_capability_probe_done','true')
+                            ON CONFLICT(key) DO UPDATE SET value='true',updated_at=NOW()""")
+                        if probe == 'supported':
+                            await conn.execute("""INSERT INTO config(key,value) VALUES('registry_snapshot_active','true')
+                                ON CONFLICT(key) DO UPDATE SET value='true',updated_at=NOW()""")
+                    if probe == 'supported':
+                        continue
+                else:
+                    log.info("[pull] initial registry capability check deferred: %s",probe)
+                    await asyncio.sleep(43200 if probe == 'budget' else 3600)
+                    continue
+            if snapshot_active:
+                import central_download_budget
+                import registry_snapshot_worker
+                result, count = await registry_snapshot_worker.run_round(
+                    db_pool, REGISTRY_URL, TGARR_UA, _adult,
+                    central_download_budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES')))
+                log.info("[pull] bounded registry snapshot: %s (%d buckets)", result, count)
+                if result in ('ok', 'idle'):
+                    async with db_pool.acquire() as conn:
+                        await conn.execute("""INSERT INTO config(key,value) VALUES('registry_pull_checked_at',$1)
+                          ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=NOW()""",str(int(time.time())))
+                for _ in range(REGISTRY_PULL_INTERVAL_SEC // 60):
+                    await asyncio.sleep(60)
+                    async with db_pool.acquire() as conn:
+                        if await conn.fetchval("SELECT value FROM config WHERE key='registry_pull_force'"):
+                            break
+                continue
             channels = []
+            all_ok = True
+            snapshot_advertised = True
             for _aud in (["sfw", "nsfw"] if _adult else ["sfw"]):
                 params = {"audience": _aud, "only_verified": "1", "limit": "5000"}
                 if _since.get(_aud):
@@ -5482,14 +5829,17 @@ async def registry_puller() -> None:
                 url = REGISTRY_URL + "/api/v1/registry?" + qs
                 try:
                     req = urllib.request.Request(
-                        url,
-                        headers={"User-Agent": TGARR_UA,
-                                 "Accept": "application/json"},
-                    )
-                    resp = await asyncio.to_thread(
-                        lambda: urllib.request.urlopen(req, timeout=30).read())
-                    channels += json.loads(resp.decode()).get("channels", [])
+                        url, headers={"User-Agent":TGARR_UA,"Accept":"application/json","Accept-Encoding":"gzip"})
+                    def read_registry():
+                        with urllib.request.urlopen(req,timeout=30) as response:
+                            return central_response.read_json(response)
+                    result=await asyncio.to_thread(read_registry)
+                    if not isinstance(result,dict) or not isinstance(result.get("channels"),list) or len(result["channels"])>5000:
+                        raise ValueError("invalid registry response")
+                    channels += result["channels"]
+                    snapshot_advertised = snapshot_advertised and result.get("snapshot_v1") is True
                 except Exception as e:
+                    all_ok = False
                     log.warning("[pull] registry GET (%s) failed: %s", _aud, e)
 
             inserted = updated = 0
@@ -5532,13 +5882,23 @@ async def registry_puller() -> None:
                     else:
                         updated += 1
 
+            if channels:
+                has_items = True
             log.info("[pull] registry sync: %d new, %d updated (of %d returned%s)",
                      inserted, updated, len(channels), ", the whole list" if _whole else "")
-            if _whole and channels:
+            if all_ok:
                 async with db_pool.acquire() as conn:
+                    if snapshot_advertised:
+                        await conn.execute("""INSERT INTO config(key,value) VALUES('registry_snapshot_active','true')
+                            ON CONFLICT(key) DO UPDATE SET value='true',updated_at=NOW()""")
+                    now_value=str(int(time.time()))
                     await conn.execute(
-                        """INSERT INTO config (key, value) VALUES ('registry_full_pull_at', $1)
-                           ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()""", str(int(time.time())))
+                        """INSERT INTO config (key,value) VALUES ('registry_pull_checked_at',$1)
+                           ON CONFLICT (key) DO UPDATE SET value=$1,updated_at=NOW()""",now_value)
+                    if _whole and channels:
+                        await conn.execute(
+                            """INSERT INTO config (key,value) VALUES ('registry_full_pull_at',$1)
+                               ON CONFLICT (key) DO UPDATE SET value=$1,updated_at=NOW()""",now_value)
             # Sleep but wake up every 60s to check for force-pull trigger
             for _ in range(REGISTRY_PULL_INTERVAL_SEC // 60):
                 await asyncio.sleep(60)
@@ -5571,6 +5931,10 @@ async def contribute_to_registry() -> None:
         return
     log.info("[federation] contribute task started; endpoint=%s interval=%ds",
              REGISTRY_URL, CONTRIBUTE_INTERVAL_SEC)
+    import upload_budget
+    import channel_contribution
+    budget_limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+    budget_ready = False
     # Anti-thundering-herd: random jitter on top of base settle delay so 1M
     # clients restarting simultaneously don't all push central in the same
     # 30s window. Base 120s + 0-600s random = first push ∈ [2min, 12min].
@@ -5579,6 +5943,10 @@ async def contribute_to_registry() -> None:
     await asyncio.sleep(initial_nap)
     while True:
         try:
+            if not budget_ready:
+                async with db_pool.acquire() as conn:
+                    await upload_budget.ensure_schema(conn)
+                budget_ready = True
             async with db_pool.acquire() as conn:
                 # Rotate instance UUID weekly.
                 row = await conn.fetchrow(
@@ -5609,34 +5977,48 @@ async def contribute_to_registry() -> None:
                               AND m.file_name IS NOT NULL) >= 100"""
                 )
 
-            if not rows:
-                nap = _adaptive_sleep_seconds(0)
-                log.info("[federation] no eligible channels — sleep %ds", nap)
-                await asyncio.sleep(nap)
-                continue
+            channels = [{"username": r["username"], "title": r["title"],
+                         "members_count": r["members_count"], "media_count": r["media_count"],
+                         "audience": r["audience"] or "sfw"} for r in rows]
+            async with db_pool.acquire() as conn:
+                saved = await conn.fetch('''
+                    SELECT username,fingerprint,last_sent_at,retry_after FROM federation_channel_state
+                    WHERE username=ANY($1::text[])
+                ''', [c['username'] for c in channels])
+                size_value = await conn.fetchval("SELECT value FROM config WHERE key='channel_contribution_batch_size'")
+            try:
+                batch_size = max(1, min(channel_contribution.MAX_CHANNELS, int(size_value or channel_contribution.MAX_CHANNELS)))
+            except (TypeError, ValueError):
+                batch_size = channel_contribution.MAX_CHANNELS
+            due = channel_contribution.select_due(channels, {r['username']:r for r in saved}, time.time(), batch_size)
 
             # Collect pending caption-discovered seeds for upload
             pending_seeds = []
+            seed_batch_size = 500
             if CONTRIBUTE_MENTIONS_ENABLED:
                 async with db_pool.acquire() as conn:
+                    seed_size_value = await conn.fetchval("SELECT value FROM config WHERE key='seed_contribution_batch_size'")
+                    try:
+                        seed_batch_size = max(1, min(500, int(seed_size_value or 500)))
+                    except (TypeError, ValueError):
+                        seed_batch_size = 500
                     pending_seeds = await conn.fetch(
                         "SELECT username, invite_link, source, audience_hint "
-                        "FROM seed_candidates "
+                        "FROM seed_candidates s "
                         "WHERE source IN ('caption-mention', 'caption-invite') "
                         "  AND contributed_at IS NULL "
+                        "  AND NOT EXISTS (SELECT 1 FROM federation_seed_rejections q "
+                        "                  WHERE q.username=s.username AND q.retry_after>NOW()) "
                         "ORDER BY added_at DESC "
-                        "LIMIT 500")
+                        "LIMIT $1", seed_batch_size)
 
+            if not due and not pending_seeds:
+                await asyncio.sleep(_adaptive_sleep_seconds(0))
+                continue
             payload = {
                 "instance_uuid": uuid_val,
                 "tgarr_version": TGARR_VERSION,
-                "channels": [{
-                    "username": r["username"],
-                    "title": r["title"],
-                    "members_count": r["members_count"],
-                    "media_count": r["media_count"],
-                    "audience": r["audience"] or "sfw",
-                } for r in rows],
+                "channels": [channel for channel, _ in due],
                 "seed_mentions": [{
                     "username": s["username"],
                     "invite_link": s["invite_link"],
@@ -5645,9 +6027,21 @@ async def contribute_to_registry() -> None:
                 } for s in pending_seeds],
             }
 
+            truncated = False
             try:
-                body_raw = json.dumps(payload).encode()
-                body_gz = gzip.compress(body_raw, compresslevel=5)
+                async with db_pool.acquire() as conn:
+                    room = await upload_budget.remaining(conn, budget_limit)
+                take_channels, take_seeds, body_raw, body_gz = upload_budget.fit_channel_batches(payload, room)
+                truncated = take_channels < len(due) or take_seeds < len(pending_seeds)
+                due, pending_seeds = due[:take_channels], pending_seeds[:take_seeds]
+                if not due and not pending_seeds:
+                    await asyncio.sleep(900)
+                    continue
+                async with db_pool.acquire() as conn:
+                    allowed = await upload_budget.reserve(conn, len(body_gz), budget_limit)
+                if not allowed:
+                    await asyncio.sleep(900)
+                    continue
                 req = urllib.request.Request(
                     REGISTRY_URL + "/api/v1/contribute",
                     data=body_gz,
@@ -5665,14 +6059,73 @@ async def contribute_to_registry() -> None:
                 resp = await asyncio.to_thread(_post)
                 result = json.loads(resp.decode())
                 log.info("[federation] contributed %s channels + %s seeds (%dKB→%dKB gzip): %s",
-                         len(rows), len(pending_seeds), len(body_raw)//1024, len(body_gz)//1024, result)
+                         len(due), len(pending_seeds), len(body_raw)//1024, len(body_gz)//1024, result)
+                if (due and result.get('status') == 'ok' and type(result.get('accepted')) is int
+                        and type(result.get('rejected')) is int
+                        and result['accepted'] == len(due) and result['rejected'] == 0):
+                    async with db_pool.acquire() as conn:
+                        await conn.executemany('''
+                            INSERT INTO federation_channel_state(username,fingerprint,last_sent_at) VALUES($1,$2,now())
+                            ON CONFLICT(username) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,last_sent_at=now(),retry_after=NULL
+                        ''', [(channel['username'], digest) for channel, digest in due])
+                        if batch_size < channel_contribution.MAX_CHANNELS:
+                            await conn.execute('''
+                                INSERT INTO config(key,value) VALUES('channel_contribution_batch_size',$1)
+                                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                            ''', str(min(channel_contribution.MAX_CHANNELS, batch_size * 2)))
+                elif (due and result.get('status') == 'ok'
+                      and type(result.get('accepted')) is int and type(result.get('rejected')) is int
+                      and result['accepted'] >= 0 and result['rejected'] > 0
+                      and result['accepted'] + result['rejected'] == len(due)):
+                    # Old and new centres both expose aggregate counts. Narrow
+                    # a partial batch until the rejected row is identifiable.
+                    async with db_pool.acquire() as conn:
+                        if len(due) == 1:
+                            channel, digest = due[0]
+                            await conn.execute('''
+                                INSERT INTO federation_channel_state(username,fingerprint,last_sent_at,retry_after)
+                                VALUES($1,$2,now(),now()+INTERVAL '30 days')
+                                ON CONFLICT(username) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,
+                                  last_sent_at=now(),retry_after=EXCLUDED.retry_after
+                            ''', channel['username'], digest)
+                        await conn.execute('''
+                            INSERT INTO config(key,value) VALUES('channel_contribution_batch_size',$1)
+                            ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                        ''', str(max(1, len(due) // 2)))
                 # Mark pushed seeds as contributed (only if server accepted)
-                if pending_seeds and result.get("status") == "ok":
+                if (pending_seeds and result.get("status") == "ok"
+                        and type(result.get('seeds_accepted')) is int
+                        and type(result.get('seeds_rejected')) is int
+                        and result.get('seeds_accepted') == len(pending_seeds)
+                        and result.get('seeds_rejected') == 0
+                        and result.get('seeds_csam_flagged', 0) == 0):
                     async with db_pool.acquire() as conn:
                         await conn.execute(
                             "UPDATE seed_candidates SET contributed_at=NOW() "
                             "WHERE username = ANY($1::text[])",
                             [s["username"] for s in pending_seeds])
+                        if seed_batch_size < 500:
+                            await conn.execute('''
+                                INSERT INTO config(key,value) VALUES('seed_contribution_batch_size',$1)
+                                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                            ''', str(min(500, seed_batch_size * 2)))
+                elif pending_seeds and result.get('status') == 'ok':
+                    accepted_seeds, rejected_seeds = result.get('seeds_accepted'), result.get('seeds_rejected')
+                    flagged_seeds = result.get('seeds_csam_flagged', 0)
+                    if (all(type(x) is int and x >= 0 for x in (accepted_seeds,rejected_seeds,flagged_seeds))
+                            and rejected_seeds + flagged_seeds > 0
+                            and accepted_seeds + rejected_seeds + flagged_seeds == len(pending_seeds)):
+                        async with db_pool.acquire() as conn:
+                            if len(pending_seeds) == 1:
+                                await conn.execute('''
+                                    INSERT INTO federation_seed_rejections(username,retry_after)
+                                    VALUES($1,now()+INTERVAL '30 days')
+                                    ON CONFLICT(username) DO UPDATE SET retry_after=EXCLUDED.retry_after
+                                ''', pending_seeds[0]['username'])
+                            await conn.execute('''
+                                INSERT INTO config(key,value) VALUES('seed_contribution_batch_size',$1)
+                                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                            ''', str(max(1, len(pending_seeds) // 2)))
             except Exception as e:
                 log.warning("[federation] contribute call failed: %s", e)
 
@@ -5681,10 +6134,12 @@ async def contribute_to_registry() -> None:
             # signal is fresh caption-mention seeds.
             async with db_pool.acquire() as conn:
                 pending_seeds_n = await conn.fetchval(
-                    """SELECT count(*) FROM seed_candidates
+                    """SELECT count(*) FROM seed_candidates s
                        WHERE source IN ('caption-mention', 'caption-invite')
-                         AND contributed_at IS NULL""")
-            nap = _adaptive_sleep_seconds(pending_seeds_n or 0)
+                         AND contributed_at IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM federation_seed_rejections q
+                                         WHERE q.username=s.username AND q.retry_after>NOW())""")
+            nap = _adaptive_sleep_seconds(max(pending_seeds_n or 0, 101 if truncated or len(due) == batch_size else 0))
             log.info("[federation] pending_seeds=%d → sleep %ds",
                      pending_seeds_n or 0, nap)
             await asyncio.sleep(nap)
@@ -5718,7 +6173,32 @@ async def federation_validator() -> None:
         return
     log.info("[fed-validator] enabled; batch=%d interval=%ds per_seed=%ds endpoint=%s",
              SEEDS_BATCH, SEEDS_INTERVAL_SEC, PER_SEED_DELAY_SEC, REGISTRY_URL)
-    await asyncio.sleep(180)  # let backfill + metadata settle first
+    import upload_budget
+    import validator_outbox
+    import contribution_ack
+    budget_limit = upload_budget.daily_limit(os.environ.get('TGARR_BACKGROUND_UPLOAD_DAILY_BYTES'))
+    budget_ready = False
+
+    async def send_validation(body):
+        req = urllib.request.Request(
+            REGISTRY_URL + '/api/v1/contribute', data=body,
+            headers={'Content-Type':'application/json', 'Content-Encoding':'gzip',
+                     'Accept-Encoding':'gzip', 'User-Agent':TGARR_UA}, method='POST')
+        def post():
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return contribution_ack.read_response(response)
+        return json.loads((await asyncio.to_thread(post)).decode())
+
+    # Distribute installations across the full interval, including after a
+    # mass update, instead of asking the center at the same 180-second mark.
+    import validator_cadence
+    try:
+        async with db_pool.acquire() as conn:
+            instance = await conn.fetchval("SELECT value FROM config WHERE key='instance_uuid'")
+        delay = validator_cadence.initial_delay(instance,SEEDS_INTERVAL_SEC)
+    except Exception:
+        delay = 180 + random.uniform(0,SEEDS_INTERVAL_SEC)
+    await asyncio.sleep(delay)
     # A restart is not a reason to validate another batch: wait out what is
     # left of the interval since the last one. (A day of updates used to mean
     # a batch per restart.)
@@ -5736,6 +6216,19 @@ async def federation_validator() -> None:
 
     while True:
         try:
+            if not budget_ready:
+                async with db_pool.acquire() as conn:
+                    await upload_budget.ensure_schema(conn)
+                budget_ready = True
+            pending = await validator_outbox.flush(db_pool, budget_limit, send_validation)
+            if pending != 'empty':
+                await asyncio.sleep(900 if pending == 'budget' else 300 if pending == 'retry' else SEEDS_INTERVAL_SEC)
+                continue
+            async with db_pool.acquire() as conn:
+                remaining = await upload_budget.remaining(conn, budget_limit)
+            if remaining < 1024:
+                await asyncio.sleep(900)
+                continue
             await _heartbeat("federation_validator", f"fetching seed batch (size={SEEDS_BATCH})")
             try:
                 async with db_pool.acquire() as conn:
@@ -5746,13 +6239,15 @@ async def federation_validator() -> None:
                 pass
             # ─── 1. Fetch a batch from central ──────────────────────────
             try:
-                url = f"{REGISTRY_URL}/api/v1/seeds?batch={SEEDS_BATCH}&kind=invite"
-                req = urllib.request.Request(url, headers={
-                    "User-Agent": TGARR_UA})
-                resp = await asyncio.to_thread(
-                    lambda: urllib.request.urlopen(req, timeout=30).read())
-                doc = json.loads(resp.decode())
-                seeds = doc.get("seeds", []) or []
+                import central_seed_fetch
+                import central_download_budget
+                seeds = await central_seed_fetch.fetch(
+                    db_pool,REGISTRY_URL,TGARR_UA,SEEDS_BATCH,
+                    central_download_budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES')))
+                if seeds is None:
+                    log.info("[fed-validator] seed discovery deferred by download budget")
+                    await asyncio.sleep(SEEDS_INTERVAL_SEC)
+                    continue
             except Exception as e:
                 log.warning("[fed-validator] seed fetch failed: %s", e)
                 await asyncio.sleep(SEEDS_INTERVAL_SEC)
@@ -5869,17 +6364,16 @@ async def federation_validator() -> None:
                         # not handed to the next install again
                         "seed_results": seed_results,
                     }
-                    req = urllib.request.Request(
-                        REGISTRY_URL + "/api/v1/contribute",
-                        data=json.dumps(payload).encode(),
-                        headers={"Content-Type": "application/json",
-                                 "User-Agent": TGARR_UA},
-                        method="POST")
-                    resp = await asyncio.to_thread(
-                        lambda: urllib.request.urlopen(req, timeout=30).read())
-                    result = json.loads(resp.decode())
-                    log.info("[fed-validator] pushed %d alive, %d outcomes: %s",
-                             len(verified_alive), len(seed_results), result)
+                    async with db_pool.acquire() as conn:
+                        queued = await validator_outbox.queue(conn, payload)
+                    if not queued:
+                        raise RuntimeError('validator outbox already occupied')
+                    result = await validator_outbox.flush(db_pool, budget_limit, send_validation)
+                    log.info("[fed-validator] %s %d alive, %d outcomes",
+                             result, len(verified_alive), len(seed_results))
+                    if result in ('budget', 'retry'):
+                        await asyncio.sleep(900 if result == 'budget' else 300)
+                        continue
                 except Exception as e:
                     log.warning("[fed-validator] contribute-back failed: %s", e)
 
@@ -6968,6 +7462,21 @@ CONTRIBUTE_RESOURCES_BATCH = int(os.environ.get("TGARR_CONTRIBUTE_RESOURCES_BATC
 CONTRIBUTE_RESOURCES_INTERVAL_SEC = int(os.environ.get("TGARR_CONTRIBUTE_RESOURCES_INTERVAL_SEC", "10"))
 
 
+_presence_retry = [0.0]  # monotonic retry deadline for old/unavailable registries
+
+
+async def _record_confirmed_resources(conn, rows, confirmed_ids):
+    """Record only acknowledgements matching the exact location sent."""
+    accepted=set(confirmed_ids)
+    values=[(r['id'],r['file_unique_id'],r['channel_username'],r['tg_message_id'])
+            for r in rows if r['id'] in accepted]
+    if values:
+        await conn.executemany('''UPDATE messages m SET contributed_at=now(),cleanup_confirmed_at=now(),
+            cleanup_confirmation=md5(m.file_unique_id || chr(31) || lower(c.username) || chr(31) || m.tg_message_id::text)
+            FROM channels c WHERE m.id=$1 AND c.id=m.channel_id AND m.file_unique_id=$2
+              AND lower(c.username)=lower($3) AND m.tg_message_id=$4''',values)
+
+
 async def contribute_resources_worker() -> None:
     """Push local file_unique_id-keyed resources to central via /api/v1/contribute_resources.
 
@@ -6989,8 +7498,43 @@ async def contribute_resources_worker() -> None:
     log.info("[contrib-res] initial jitter sleep %.0fs", initial_nap)
     await asyncio.sleep(initial_nap)
 
+    import upload_budget
+    import contribution_ack
+    budget_ready = False
+    budget_limit = upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+
+    async def budgeted_presence(path, payload):
+        # Same JSON and gzip settings as _central_post; charge before network I/O.
+        charge = len(gzip.compress(json.dumps(payload).encode(), 5))
+        async with db_pool.acquire() as conn:
+            if not await upload_budget.reserve(conn, charge, budget_limit):
+                raise upload_budget.Exhausted()
+        return await _central_post(path, payload)
+
     while True:
         try:
+            if not budget_ready:
+                async with db_pool.acquire() as conn:
+                    await upload_budget.ensure_schema(conn)
+                    retry_value = await conn.fetchval("SELECT value FROM config WHERE key='resource_presence_retry_after'")
+                try:
+                    retry_at = int(retry_value or 0)
+                    remaining_retry = retry_at - time.time()
+                    if 0 < remaining_retry <= 86400:
+                        _presence_retry[0] = max(_presence_retry[0], time.monotonic() + remaining_retry)
+                except (TypeError, ValueError):
+                    pass
+                budget_ready = True
+            # A small fixed header and one location cannot fit in fewer than
+            # 64 compressed bytes. Avoid repeatedly sweeping a large local
+            # index when today's shared contribution budget is already spent.
+            async with db_pool.acquire() as conn:
+                room = await upload_budget.remaining(conn, budget_limit)
+            if room < 64:
+                delay=upload_budget.seconds_until_budget_window()+random.uniform(0,upload_budget.BUDGET_JITTER)
+                await _heartbeat("contribute_resources_worker", "daily upload budget reached", quiet_for=int(delay))
+                await asyncio.sleep(delay)
+                continue
             await _heartbeat("contribute_resources_worker", "scanning pending")
             async with db_pool.acquire() as conn:
                 uuid_val = await conn.fetchval(
@@ -6999,6 +7543,18 @@ async def contribute_resources_worker() -> None:
                     log.info("[contrib-res] no instance_uuid yet, sleep 5min")
                     await asyncio.sleep(300)
                     continue
+                # Historical contribution timestamps may predate per-location
+                # acknowledgements. Recheck only removed channels, under the
+                # normal shared upload budget, before allowing cleanup.
+                await conn.execute('''UPDATE messages m SET contributed_at=NULL FROM channels c
+                    WHERE m.channel_id=c.id AND c.username IS NOT NULL AND c.local_root IS NULL
+                      AND NOT COALESCE(c.is_joined,false) AND NOT COALESCE(c.subscribed,false)
+                      AND (c.unfollowed_at IS NOT NULL OR c.telegram_left_at IS NOT NULL)
+                      AND COALESCE(c.category,'')<>'personal' AND COALESCE(c.title,'') NOT ILIKE 'KwickPOS%'
+                      AND COALESCE(c.audience,'sfw')<>'blocked_csam' AND m.file_unique_id IS NOT NULL
+                      AND COALESCE(m.media_type,'')<>'photo' AND m.contributed_at IS NOT NULL
+                      AND m.cleanup_confirmation IS DISTINCT FROM
+                          md5(m.file_unique_id || chr(31) || lower(c.username) || chr(31) || m.tg_message_id::text)''')
                 rows = await conn.fetch(f"""
                     SELECT m.id, m.tg_message_id, m.file_unique_id, m.file_name,
                            m.file_size, m.mime_type, m.media_type,
@@ -7008,13 +7564,16 @@ async def contribute_resources_worker() -> None:
                     JOIN channels c ON c.id = m.channel_id
                     WHERE m.file_unique_id IS NOT NULL
                       AND m.contributed_at IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM federation_resource_rejections q
+                                      WHERE q.message_id=m.id AND q.retry_after>NOW())
                       AND COALESCE(c.audience, 'sfw') <> 'blocked_csam'
                       AND c.username IS NOT NULL AND c.username <> ''
                       -- Photos carry no file name and are of no use to an
                       -- index of movies / TV / books / music, yet they were
                       -- ~63% of everything stored centrally.
                       AND COALESCE(m.media_type, '') <> 'photo'
-                    ORDER BY m.id DESC
+                    ORDER BY (CASE WHEN (c.unfollowed_at IS NOT NULL OR c.telegram_left_at IS NOT NULL)
+                       AND NOT COALESCE(c.is_joined,false) AND NOT COALESCE(c.subscribed,false) THEN 0 ELSE 1 END), m.id DESC
                     LIMIT {CONTRIBUTE_RESOURCES_BATCH}
                 """)
             if not rows:
@@ -7026,21 +7585,45 @@ async def contribute_resources_worker() -> None:
                 continue
 
             # ── Bloom handshake: skip fuids central already has at consensus. ──
-            await _refresh_bloom_sketch()
-            push_rows = []
-            skipped_ids = []
-            for r in rows:
-                if r["file_unique_id"] and _bloom_contains(r["file_unique_id"]):
-                    skipped_ids.append(r["id"])  # mark contributed without push
-                else:
-                    push_rows.append(r)
+            # Prefer exact checks of both file and source location: traffic is
+            # proportional to the new batch, independent of registry size.
+            # On old servers or errors, send the whole batch rather than lose a new location.
+            from presence_client import check as check_presence, partition, MAX_ENTRIES
+            flags = None
+            if len(rows) <= MAX_ENTRIES and time.monotonic() >= _presence_retry[0]:
+                try:
+                    entries = [[r["file_unique_id"], r["channel_username"], r["tg_message_id"]] for r in rows]
+                    async with db_pool.acquire() as conn:
+                        room = await upload_budget.remaining(conn, budget_limit)
+                    check_room = min(32768, room // 4)
+                    take = upload_budget.fit_presence({'instance_uuid':uuid_val, 'entries':entries}, check_room)
+                    if take:
+                        rows, entries = rows[:take], entries[:take]
+                        flags = await check_presence(budgeted_presence, uuid_val, entries)
+                        _presence_retry[0] = 0
+                        async with db_pool.acquire() as conn:
+                            await conn.execute("DELETE FROM config WHERE key='resource_presence_retry_after'")
+                except upload_budget.Exhausted:
+                    # The check itself may be too large; a smaller direct
+                    # contribution can still fit and must not be starved.
+                    log.info("[contrib-res] no room for presence check; trying a bounded upload")
+                except Exception as e:
+                    _presence_retry[0] = time.monotonic() + 86400
+                    try:
+                        async with db_pool.acquire() as conn:
+                            await conn.execute('''
+                                INSERT INTO config(key,value) VALUES('resource_presence_retry_after',$1)
+                                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                            ''', str(int(time.time() + 86400)))
+                    except Exception:
+                        pass
+                    log.info("[contrib-res] exact presence unavailable; sending full batch: %s", e)
+            push_rows, skipped_ids = partition(rows, flags)
             if skipped_ids:
                 # Skipped rows are already at consensus on central — record locally
                 # so we don't keep retesting them every cycle. Saves DB scan time.
                 async with db_pool.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE messages SET contributed_at=NOW() "
-                        "WHERE id = ANY($1::bigint[])", skipped_ids)
+                    await _record_confirmed_resources(conn,rows,skipped_ids)
                 log.info("[contrib-res] bloom: skipped %d/%d (%d to push) — "
                          "central already has consensus on these",
                          len(skipped_ids), len(rows), len(push_rows))
@@ -7052,6 +7635,10 @@ async def contribute_resources_worker() -> None:
                            JOIN channels c ON c.id = m.channel_id
                            WHERE m.file_unique_id IS NOT NULL
                              AND m.contributed_at IS NULL
+                             AND NOT EXISTS (SELECT 1 FROM federation_resource_rejections q
+                                             WHERE q.message_id=m.id AND q.retry_after>NOW())
+                             AND c.username IS NOT NULL AND c.username <> ''
+                             AND COALESCE(m.media_type, '') <> 'photo'
                              AND COALESCE(c.audience, 'sfw') <> 'blocked_csam'""")
                 nap = _adaptive_sleep_seconds(pending_after or 0)
                 log.info("[contrib-res] all-bloom-skipped; backlog=%d sleep %ds",
@@ -7062,6 +7649,7 @@ async def contribute_resources_worker() -> None:
             payload = {
                 "instance_uuid": uuid_val,
                 "tgarr_version": TGARR_VERSION,
+                "ack_format": "bitmap-v1",
                 "resources": [{
                     "file_unique_id": r["file_unique_id"],
                     "file_name": r["file_name"],
@@ -7078,7 +7666,22 @@ async def contribute_resources_worker() -> None:
 
             try:
                 body_raw = json.dumps(payload).encode()
-                body_gz = gzip.compress(body_raw, compresslevel=5)
+                async with db_pool.acquire() as conn:
+                    room = await upload_budget.remaining(conn, budget_limit)
+                take, body_raw, body_gz = upload_budget.fit_resources(payload, room)
+                if not take:
+                    delay=upload_budget.seconds_until_budget_window()+random.uniform(0,upload_budget.BUDGET_JITTER)
+                    await _heartbeat("contribute_resources_worker", "daily upload budget reached", quiet_for=int(delay))
+                    await asyncio.sleep(delay)
+                    continue
+                push_rows = push_rows[:take]
+                async with db_pool.acquire() as conn:
+                    allowed = await upload_budget.reserve(conn, len(body_gz), budget_limit)
+                if not allowed:
+                    delay=upload_budget.seconds_until_budget_window()+random.uniform(0,upload_budget.BUDGET_JITTER)
+                    await _heartbeat("contribute_resources_worker", "daily upload budget reached", quiet_for=int(delay))
+                    await asyncio.sleep(delay)
+                    continue
                 req = urllib.request.Request(
                     REGISTRY_URL + "/api/v1/contribute_resources",
                     data=body_gz,
@@ -7089,21 +7692,25 @@ async def contribute_resources_worker() -> None:
                     method="POST")
                 def _post():
                     with urllib.request.urlopen(req, timeout=120) as r:
-                        raw = r.read()
-                        if r.headers.get("content-encoding", "").lower() == "gzip":
-                            raw = gzip.decompress(raw)
-                        return raw
+                        return contribution_ack.read_response(r)
                 resp = await asyncio.to_thread(_post)
                 result = json.loads(resp.decode())
                 log.info("[contrib-res] pushed %d resources (%dKB→%dKB gzip): %s",
                          len(push_rows), len(body_raw)//1024, len(body_gz)//1024, result)
-                if result.get("status") == "ok":
-                    async with db_pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE messages SET contributed_at=NOW() WHERE id = ANY($1::bigint[])",
-                            [r["id"] for r in push_rows])
-                    await _heartbeat("contribute_resources_worker",
-                                     f"pushed {len(push_rows)}, skipped {len(skipped_ids)} via bloom")
+                accepted_ids, rejected_ids = contribution_ack.partition(result, push_rows)
+                async with db_pool.acquire() as conn:
+                    async with conn.transaction():
+                        if accepted_ids:
+                            await _record_confirmed_resources(conn,push_rows,accepted_ids)
+                            await conn.execute("DELETE FROM federation_resource_rejections WHERE message_id=ANY($1::bigint[])", accepted_ids)
+                        if rejected_ids:
+                            await conn.execute('''
+                                INSERT INTO federation_resource_rejections(message_id,retry_after)
+                                SELECT id,NOW()+INTERVAL '30 days' FROM unnest($1::bigint[]) AS id
+                                ON CONFLICT(message_id) DO UPDATE SET retry_after=EXCLUDED.retry_after
+                            ''', rejected_ids)
+                await _heartbeat("contribute_resources_worker",
+                                 f"acknowledged {len(accepted_ids)}, deferred {len(rejected_ids)}, skipped {len(skipped_ids)}")
             except Exception as e:
                 log.warning("[contrib-res] POST failed: %s", e)
                 await _heartbeat("contribute_resources_worker",
@@ -7116,6 +7723,10 @@ async def contribute_resources_worker() -> None:
                        JOIN channels c ON c.id = m.channel_id
                        WHERE m.file_unique_id IS NOT NULL
                          AND m.contributed_at IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM federation_resource_rejections q
+                                         WHERE q.message_id=m.id AND q.retry_after>NOW())
+                         AND c.username IS NOT NULL AND c.username <> ''
+                         AND COALESCE(m.media_type, '') <> 'photo'
                          AND COALESCE(c.audience, 'sfw') <> 'blocked_csam'""")
             nap = _adaptive_sleep_seconds(pending_after or 0)
             log.info("[contrib-res] backlog=%d → sleep %ds", pending_after or 0, nap)
@@ -7126,47 +7737,32 @@ async def contribute_resources_worker() -> None:
 
 
 # ═════════════════════════════════════════════════
-# "Unfollow" means: I do not want this channel here.
-#
-# It used to mean "stop reading it" and nothing else - or, with
-# TGARR_INDEX_PURGE on, "clear it once the channel has been read to the end,
-# every file has been reported to tgarr.me AND tgarr.me confirms each one".
-# A channel that was unfollowed is no longer read, so it never reaches the
-# end; and tgarr.me does not confirm every file. In practice an unfollowed
-# channel stayed in the list, with its films and files, for good.
-#
-# Those rails ("never delete what tgarr.me lacks") are right for what the
-# PROGRAM lets go of by itself, and they still apply there. A channel the
-# USER unfollowed is their decision: its files get a few hours to be
-# reported (so the federation keeps the record), then the channel's index is
-# cleared and the channel leaves the list. It can be followed again from
-# Discover. Kept: files saved to this machine, favourites, and anything with
-# a download in progress - a channel that still holds such rows stays in the
-# list, marked cleared. Private chats and KwickPOS* are never touched.
-# Nothing is sent to tgarr.me about the unfollow, and nothing is removed there.
+# Removed channels are hidden immediately. Their public resource locations
+# are rechecked or contributed under the shared budget; eligible index rows
+# can be cleared only after every location has an exact acknowledgement.
+# Saved files, favourites, downloads and non-contributable records stay local.
+# Private chats and KwickPOS* channels are never touched.
 # ═════════════════════════════════════════════════
-# (one hour: long enough for a report that is already on its way, short enough that
-     # "remove" does not look as if nothing had happened; it was six)
-UNFOLLOW_REPORT_GRACE_HOURS = int(os.environ.get("TGARR_UNFOLLOW_REPORT_GRACE_HOURS", "1"))
-
 _UNFOLLOW_PICK_SQL = """
     SELECT c.id, c.username, c.title FROM channels c
-    WHERE c.unfollowed_at IS NOT NULL
+    WHERE (c.unfollowed_at IS NOT NULL OR c.telegram_left_at IS NOT NULL)
       AND COALESCE(c.is_joined, FALSE) = FALSE
       AND COALESCE(c.subscribed, FALSE) = FALSE
+      AND c.username IS NOT NULL AND c.local_root IS NULL
       AND COALESCE(c.title, '') NOT ILIKE 'KwickPOS%'
       AND COALESCE(c.category, '') <> 'personal'
-      AND (c.purged_at IS NULL OR c.purged_at < c.unfollowed_at)      -- cleared since it was unfollowed: done
-      AND (c.unfollowed_at < NOW() - make_interval(hours => $1)
-           OR NOT EXISTS (SELECT 1 FROM messages m
-                          WHERE m.channel_id = c.id AND m.file_unique_id IS NOT NULL
-                            AND m.contributed_at IS NULL))
-    ORDER BY c.unfollowed_at LIMIT 1"""
+      AND (c.purged_at IS NULL OR c.purged_at < COALESCE(c.unfollowed_at,c.telegram_left_at))
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.channel_id=c.id
+            AND m.file_unique_id IS NOT NULL AND COALESCE(m.media_type,'')<>'photo'
+            AND m.cleanup_confirmation IS DISTINCT FROM
+              md5(m.file_unique_id || chr(31) || lower(c.username) || chr(31) || m.tg_message_id::text))
+    ORDER BY COALESCE(c.unfollowed_at,c.telegram_left_at) LIMIT 1"""
 
 # rows the user has a stake in: a file saved here, or a favourite
 _UNFOLLOW_CLEARABLE_SQL = """
-    SELECT m.id FROM messages m
-    WHERE m.channel_id = $1
+    SELECT m.id FROM messages m JOIN channels c ON c.id=m.channel_id
+    WHERE m.channel_id = $1 AND m.file_unique_id IS NOT NULL
+      AND m.cleanup_confirmation=md5(m.file_unique_id || chr(31) || lower(c.username) || chr(31) || m.tg_message_id::text)
       AND (m.local_path IS NULL OR m.local_path LIKE '\\_\\_%' ESCAPE '\\')
       AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id = m.id)
     LIMIT 5000"""
@@ -7175,25 +7771,36 @@ _UNFOLLOW_CLEARABLE_SQL = """
 async def _unfollow_clear_once() -> "str | None":
     """Clear one batch of one unfollowed channel. Returns what was done, or None."""
     async with db_pool.acquire() as conn:
-        ch = await conn.fetchrow(_UNFOLLOW_PICK_SQL, UNFOLLOW_REPORT_GRACE_HOURS)
+        ch = await conn.fetchrow(_UNFOLLOW_PICK_SQL)
         if not ch:
             return None
         ids = [r["id"] for r in await conn.fetch(_UNFOLLOW_CLEARABLE_SQL, ch["id"])]
     uname = ch["username"] or f"chat-{ch['id']}"
-    n = await _drop_gone_messages(ch["id"], ids) if ids else 0
+    n = await _drop_gone_messages(ch["id"], ids, require_unfollowed=True) if ids else 0
     if n:
         log.info("[unfollow] @%s: cleared %d index rows", uname, n)
         return f"@{uname}: cleared {n}"
     # nothing (more) could be cleared: the channel is done
     async with db_pool.acquire() as conn:
+        still_left=await conn.fetchval('''SELECT 1 FROM channels WHERE id=$1 AND username IS NOT NULL AND local_root IS NULL
+            AND NOT COALESCE(is_joined,false) AND NOT COALESCE(subscribed,false)
+            AND (unfollowed_at IS NOT NULL OR telegram_left_at IS NOT NULL)''',ch['id'])
+        if not still_left: return None
         left = await conn.fetchval("SELECT count(*) FROM messages WHERE channel_id = $1", ch["id"])
         if left == 0:
-            await conn.execute("DELETE FROM channels WHERE id = $1", ch["id"])
-            log.info("[unfollow] @%s: cleared, removed from the list", uname)
-            return f"@{uname}: removed"
+            deleted=await conn.fetchval('''DELETE FROM channels c WHERE c.id=$1 AND c.username IS NOT NULL
+                AND c.local_root IS NULL AND NOT COALESCE(c.is_joined,false) AND NOT COALESCE(c.subscribed,false)
+                AND (c.unfollowed_at IS NOT NULL OR c.telegram_left_at IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.channel_id=c.id) RETURNING c.id''',ch['id'])
+            if deleted:
+                log.info("[unfollow] @%s: cleared, removed from the list", uname)
+                return f"@{uname}: removed"
+            return None
         # still unfollowed - clearing unfollowed_at once put the channel back in the main list (QA 2026-11-17 #1);
         # purged_at after unfollowed_at marks it done, and _UNFOLLOW_PICK_SQL passes it by from now on
-        await conn.execute("UPDATE channels SET purged_at = NOW() WHERE id = $1", ch["id"])
+        await conn.execute('''UPDATE channels SET purged_at=NOW() WHERE id=$1
+            AND NOT COALESCE(is_joined,false) AND NOT COALESCE(subscribed,false)
+            AND (unfollowed_at IS NOT NULL OR telegram_left_at IS NOT NULL)''',ch['id'])
         log.info("[unfollow] @%s: cleared; %d saved / favourite / downloading row(s) kept", uname, left)
         return f"@{uname}: cleared, kept {left}"
 
@@ -7218,7 +7825,7 @@ async def unfollow_clear_worker() -> None:
 # local index. Central is the source of truth; grab rehydrates on demand. ──
 INDEX_PURGE_ENABLED = os.environ.get("TGARR_INDEX_PURGE", "false").lower() == "true"
 INDEX_PURGE_INTERVAL_SEC = int(os.environ.get("TGARR_INDEX_PURGE_INTERVAL_SEC", "180"))
-INDEX_PURGE_BATCH = int(os.environ.get("TGARR_INDEX_PURGE_BATCH", "2000"))
+INDEX_PURGE_BATCH = max(1,min(5000,int(os.environ.get("TGARR_INDEX_PURGE_BATCH", "2000"))))
 
 
 async def _instance_uuid_val():
@@ -7228,6 +7835,8 @@ async def _instance_uuid_val():
 
 async def _central_post(path: str, payload: dict, timeout: int = 120) -> dict:
     """POST gzip JSON to central, return parsed JSON. Raises on failure."""
+    import bot_upload_policy
+    bot_upload_policy.assert_allowed(path)
     body_gz = gzip.compress(json.dumps(payload).encode(), 5)
     req = urllib.request.Request(
         REGISTRY_URL + path, data=body_gz,
@@ -7236,13 +7845,10 @@ async def _central_post(path: str, payload: dict, timeout: int = 120) -> dict:
                  "User-Agent": TGARR_UA},
         method="POST")
     def _post():
+        import central_response
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-            if r.headers.get("content-encoding", "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-            return raw
-    resp = await asyncio.to_thread(_post)
-    return json.loads(resp.decode())
+            return central_response.read_json(r)
+    return await asyncio.to_thread(_post)
 
 
 async def _central_resolve(fuids: list) -> dict:
@@ -7253,94 +7859,123 @@ async def _central_resolve(fuids: list) -> dict:
     if not fuids:
         return {}
     try:
+        import upload_budget
         uuid_val = await _instance_uuid_val()
-        result = await _central_post("/api/v1/resolve_resources",
-                                     {"instance_uuid": uuid_val or "",
-                                      "file_unique_ids": list(fuids)})
+        payload={"instance_uuid":uuid_val or "", "file_unique_ids":list(fuids)}
+        charge=len(gzip.compress(json.dumps(payload).encode(),5))
+        limit=upload_budget.daily_limit(os.environ.get("TGARR_BACKGROUND_UPLOAD_DAILY_BYTES"))
+        async with db_pool.acquire() as conn:
+            if not await upload_budget.reserve(conn,charge,limit):
+                return {}
+        result = await _central_post("/api/v1/resolve_resources",payload)
         return result.get("resolved", {}) or {}
     except Exception as e:
         log.warning("[central-resolve] failed: %s", e)
         return {}
 
 
-async def _central_channel_resources(username: str, after: int = 0) -> list:
-    """Fetch a channel's full resource index from central (for rehydrate)."""
-    if not username:
-        return []
-    # A plain GET: it says nothing about this install, and the CDN in front
-    # of tgarr.me answers most of them without the registry being asked.
+async def _central_channel_resources(username: str, after: int = 0):
+    """Fetch a small optional channel seed within the daily download budget.
+
+    None means unavailable or deferred; an empty list is a successful empty
+    response. No account identifiers or session data are sent.
+    """
+    if not username:return None
+    import central_download_budget as budget
+    import central_response
+    limit=budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES'))
+    try:
+        async with db_pool.acquire() as conn:
+            token=await budget.reserve(conn,limit)
+    except Exception:
+        return None
+    if token is None:return None
     def _get():
         import urllib.parse
-        url = (REGISTRY_URL + "/api/v1/channel_resources?channel="
-               + urllib.parse.quote(username.lstrip("@"))
-               + (f"&after={int(after)}" if after else ""))
-        req = urllib.request.Request(url, headers={"User-Agent": TGARR_UA, "Accept-Encoding": "gzip"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            raw = r.read(32 * 1024 * 1024)
-            if r.headers.get("content-encoding", "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-            return json.loads(raw.decode())
+        url=(REGISTRY_URL + '/api/v1/channel_resources?channel='
+             + urllib.parse.quote(username.lstrip('@'))+'&limit=40'
+             + (f'&after={int(after)}' if after else ''))
+        req=urllib.request.Request(url,headers={'User-Agent':TGARR_UA,'Accept-Encoding':'gzip'})
+        with urllib.request.urlopen(req,timeout=60) as r:
+            return central_response.read_json(r,max_wire=budget.MAX_WIRE,max_body=512*1024,return_wire=True)
     try:
-        result = await asyncio.to_thread(_get)
-        return result.get("resources", []) or []
+        result,wire=await asyncio.to_thread(_get)
+        try:
+            async with db_pool.acquire() as conn:
+                await budget.settle(conn,token,wire)
+        except Exception:
+            # The full reservation remains charged if settlement is uncertain.
+            pass
+        if (not isinstance(result,dict) or result.get('status')!='ok'
+                or not isinstance(result.get('resources'),list) or len(result['resources'])>40):
+            raise ValueError('invalid channel list')
+        return result['resources']
     except Exception as e:
-        log.info("[rehydrate] tgarr.me has no list for @%s right now (%s)", username, str(e)[:80])
-        return []
+        log.info('[rehydrate] central list deferred (%s)',type(e).__name__)
+        return None
 
 
-async def _rehydrate_channel(channel_id: int, tg_chat_id: int, username: str, after: int = 0) -> int:
-    """Re-seed a purged channel's local index from central so grab/download
-    works again. Central indexes by username, so private/no-username channels
-    can't rehydrate (returns 0). file_dc is absent in central → starts NULL and
-    backfills on first fetch. Returns rows restored."""
+async def _rehydrate_channel(channel_id: int, tg_chat_id: int, username: str, after: int = 0):
+    """Treat central locations as hints; index only messages verified by this account."""
+    if not CURRENT_USER_ID or not tg_chat_id or not username:
+        return None
     resources = await _central_channel_resources(username, after)
+    if resources is None:
+        return None
     if not resources:
         return 0
-    from datetime import datetime as _dt
+    expected = {}
+    for row in resources:
+        msg_id, fuid = row.get("msg_id"), row.get("file_unique_id")
+        if type(msg_id) is int and msg_id > 0 and isinstance(fuid, str) and fuid:
+            expected.setdefault(msg_id, set()).add(fuid)
+    if not expected:
+        return 0
+    try:
+        messages = await asyncio.wait_for(
+            _mtproto("get_messages", lambda: app.get_messages(tg_chat_id, list(expected)),
+                     wait=False, user=False), timeout=30)
+    except Exception as exc:
+        log.info("[rehydrate] @%s verification deferred: %s", username, type(exc).__name__)
+        return None
+    if not isinstance(messages, list):
+        messages = [messages]
     restored = 0
-    async with db_pool.acquire() as conn:
-        for r in resources:
-            fuid = r.get("file_unique_id")
-            msg_id = r.get("msg_id")
-            if not fuid or not msg_id:
-                continue
-            fname = r.get("file_name")
-            posted_dt = None
-            if r.get("posted_at"):
-                try:
-                    posted_dt = _dt.fromisoformat(r["posted_at"])
-                except Exception:
-                    posted_dt = None
-            new_id = await conn.fetchval(
-                """INSERT INTO messages
-                     (channel_id, tg_message_id, tg_chat_id, file_unique_id,
-                      file_name, file_size, mime_type, media_type, posted_at,
-                      detected_lang, contributed_at)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-                   ON CONFLICT (channel_id, tg_message_id) DO NOTHING
-                   RETURNING id""",
-                channel_id, msg_id, tg_chat_id, fuid, fname,
-                r.get("file_size"), r.get("mime_type"), r.get("media_type"),
-                posted_dt, _detect_lang(fname or ""))
-            if new_id:
-                restored += 1
-                if fname:
-                    try:
-                        await maybe_create_release(
-                            conn, new_id, fname, r.get("file_size"), posted_dt)
-                    except Exception:
-                        pass
-    log.info("[rehydrate] @%s restored %d rows from central", username, restored)
+    for msg in messages:
+        if not msg or getattr(msg, "empty", False):
+            continue
+        chat = getattr(msg, "chat", None)
+        msg_id = getattr(msg, "id", None)
+        if getattr(chat, "id", None) != tg_chat_id or msg_id not in expected:
+            continue
+        media = next((getattr(msg, kind, None) for kind in
+                      ("video", "document", "audio", "animation", "voice", "video_note", "photo")
+                      if getattr(msg, kind, None)), None)
+        if getattr(media, "file_unique_id", None) not in expected[msg_id]:
+            continue
+        if await ingest_message(msg):
+            restored += 1
+    log.info("[rehydrate] @%s verified and indexed %d messages", username, restored)
     return restored
 
 
-async def _purge_messages(channel_id: int, msg_ids) -> int:
+async def _purge_messages(channel_id: int, msg_ids, require_unfollowed: bool = False) -> int:
     """FK-safe delete of messages for one channel (downloads → releases →
     messages, one transaction). msg_ids=None purges every message in the
     channel. Messages whose release has an active/queued download are kept, and so are favourites and rows
     with a saved file (QA #37: every purge path used to delete them). Returns count of messages deleted."""
     async with db_pool.acquire() as conn:
         async with conn.transaction():
+            if require_unfollowed:
+                eligible=await conn.fetchval('''SELECT 1 FROM channels WHERE id=$1 AND username IS NOT NULL AND local_root IS NULL
+                    AND NOT COALESCE(is_joined,false) AND NOT COALESCE(subscribed,false)
+                    AND (unfollowed_at IS NOT NULL OR telegram_left_at IS NOT NULL) FOR UPDATE''',channel_id)
+                if not eligible: return 0
+                confirmed=await conn.fetch('''SELECT m.id FROM messages m JOIN channels c ON c.id=m.channel_id
+                    WHERE m.channel_id=$1 AND m.id=ANY($2::bigint[]) AND m.file_unique_id IS NOT NULL
+                    AND m.cleanup_confirmation=md5(m.file_unique_id || chr(31) || lower(c.username) || chr(31) || m.tg_message_id::text)''',channel_id,msg_ids)
+                msg_ids=[r['id'] for r in confirmed]
+                if not msg_ids: return 0
             protected = {r["id"] for r in await conn.fetch(
                 """SELECT id FROM messages WHERE channel_id = $1
                      AND (id IN (SELECT msg_id FROM favorites)
@@ -7456,6 +8091,7 @@ async def index_purge_worker() -> None:
                     WHERE (c.category='noise' OR c.content_category='noise')
                       AND COALESCE(c.is_joined,FALSE)=FALSE
                       AND COALESCE(c.subscribed,FALSE)=FALSE
+                      AND c.unfollowed_at IS NULL AND c.telegram_left_at IS NULL
                       AND COALESCE(c.title,'') NOT ILIKE 'KwickPOS%'
                       AND COALESCE(c.category,'') <> 'personal'
                       -- a row the purge may take: favourites and saved files stay, so a channel holding only
@@ -7491,6 +8127,7 @@ async def index_purge_worker() -> None:
                     WHERE COALESCE(c.deep_backfilled,FALSE)=TRUE
                       AND COALESCE(c.is_joined,FALSE)=FALSE
                       AND COALESCE(c.subscribed,FALSE)=FALSE
+                      AND c.unfollowed_at IS NULL AND c.telegram_left_at IS NULL
                       AND COALESCE(c.title,'') NOT ILIKE 'KwickPOS%'
                       AND COALESCE(c.category,'') <> 'personal'
                       -- Central indexes resources by channel USERNAME; a no-
@@ -7579,7 +8216,7 @@ async def _session_revoke_watcher():
         await asyncio.sleep(60)
 
 
-MEMBERSHIP_SYNC_INTERVAL_SEC = int(os.environ.get("TGARR_MEMBERSHIP_SYNC_INTERVAL_SEC", "1800"))
+MEMBERSHIP_SYNC_INTERVAL_SEC = int(os.environ.get("TGARR_MEMBERSHIP_SYNC_INTERVAL_SEC", "60"))
 
 
 async def membership_sync_worker():
@@ -7598,53 +8235,36 @@ async def membership_sync_worker():
     flag; it never joins or leaves anything. Personal chats are safe either
     way: the leave worker acts only on auto_joined channels.
     """
-    from pyrogram import raw
-    await asyncio.sleep(90)
+    import bot_dialogs
+    await asyncio.sleep(15)
+    last_scan = 0.0
     while True:
         try:
-            member: set = set()
-            complete = True
-            try:
-                async for d in _dialogs():
-                    if d.chat and d.chat.type.name in ("CHANNEL", "SUPERGROUP", "GROUP"):
-                        member.add(d.chat.id)
-            except Exception as e:
-                complete = False
-                log.info("[membership] dialog list incomplete (%s) - flags not cleared this round",
-                         str(e)[:80])
-            if complete:
-                try:
-                    r = await _mtproto("get_dialogs", lambda: app.invoke(
-                        raw.functions.messages.GetDialogs(
-                            offset_date=0, offset_id=0,
-                            offset_peer=raw.types.InputPeerEmpty(),
-                            limit=100, hash=0, folder_id=1)))
-                    for c in getattr(r, "chats", []) or []:
-                        if getattr(c, "left", False) or "Forbidden" in type(c).__name__:
-                            continue
-                        if type(c).__name__ == "Channel":
-                            member.add(int(f"-100{c.id}"))
-                        elif type(c).__name__ == "Chat":
-                            member.add(-c.id)
-                    if len(getattr(r, "dialogs", []) or []) >= 100:
-                        complete = False     # archive longer than one page: do not clear
-                except Exception as e:
-                    complete = False
-                    log.info("[membership] archive folder not readable (%s) - flags not cleared",
-                             str(e)[:80])
+            last_scan = time.monotonic()
+            account = CURRENT_USER_ID
+            member,bots,complete=await bot_dialogs.collect(_dialogs)
+            if not complete:
+                log.info("[membership] dialog list incomplete - flags not cleared this round")
+            if account and account == CURRENT_USER_ID and (member or bots):
+                async with db_pool.acquire() as conn:
+                    await bot_dialogs.reconcile(conn, account, bots, complete)
             if member:
                 ids = list(member)
                 async with db_pool.acquire() as conn:
                     on = await conn.fetch(
-                        """UPDATE channels SET is_joined = TRUE
+                        """UPDATE channels SET is_joined = TRUE, telegram_left_at = NULL
                            WHERE tg_chat_id = ANY($1::bigint[])
-                             AND NOT COALESCE(is_joined, FALSE)
-                           RETURNING COALESCE(username, title) AS n""", ids)
+                             AND (NOT COALESCE(is_joined, FALSE) OR telegram_left_at IS NOT NULL)
+                             AND (account_user_id = $2 OR account_user_id IS NULL)
+                           RETURNING COALESCE(username, title) AS n""", ids, account)
                     off = []
                     if complete:
                         off = await conn.fetch(
-                            """UPDATE channels SET is_joined = FALSE
-                               WHERE COALESCE(is_joined, FALSE)
+                            """UPDATE channels SET is_joined = FALSE, telegram_left_at = now()
+                               WHERE (COALESCE(is_joined, FALSE)
+                                  OR (COALESCE(hidden, FALSE) AND NOT COALESCE(subscribed, FALSE)
+                                      AND username IS NOT NULL AND local_root IS NULL
+                                      AND telegram_left_at IS NULL))
                                  AND tg_chat_id <> ALL($1::bigint[])
                                  AND (account_user_id = $2 OR account_user_id IS NULL)
                                RETURNING COALESCE(username, title) AS n""",
@@ -7662,7 +8282,15 @@ async def membership_sync_worker():
         except Exception as e:
             log.exception("[membership] sync error: %s", e)
             await _heartbeat("membership_sync_worker", error=str(e)[:200])
-        await asyncio.sleep(MEMBERSHIP_SYNC_INTERVAL_SEC)
+        try:
+            await asyncio.wait_for(_MEMBERSHIP_WAKE.wait(), timeout=MEMBERSHIP_SYNC_INTERVAL_SEC)
+            # Coalesce metadata update bursts without turning them into
+            # unrestricted Telegram dialog-list scans.
+            delay=max(0.0,30.0-(time.monotonic()-last_scan))
+            if delay: await asyncio.sleep(delay)
+            _MEMBERSHIP_WAKE.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 async def audience_classifier_worker():
@@ -7862,9 +8490,41 @@ async def _session_saver() -> None:
             log.debug("[session] save: %s", e)
 
 
+async def _restore_flood_halts():
+    async with db_pool.acquire() as conn:
+        flood_rows = await conn.fetch("SELECT key,value FROM config WHERE key LIKE 'mtproto_flood:%'")
+    for row in flood_rows:
+        method = row['key'].removeprefix('mtproto_flood:')
+        try:
+            until = int(row['value'])
+        except (TypeError, ValueError):
+            continue
+        if method and until > time.time():
+            _MTPROTO_HALT_UNTIL[method] = max(_MTPROTO_HALT_UNTIL.get(method, 0), until)
+
+
 async def main() -> None:
     global CURRENT_USER_ID, CURRENT_DC
     await init_db()
+    await _restore_flood_halts()
+    # Client-local bot index, account choices and checkpoints; no network here.
+    import bot_index
+    import bot_media_jobs
+    import bot_target_search
+    import bot_manual_harvest
+    import bot_direct_jobs
+    import upload_budget
+    import central_download_budget
+    import registry_snapshot_worker
+    async with db_pool.acquire() as conn:
+        await upload_budget.ensure_schema(conn)
+        await registry_snapshot_worker.ensure_schema(conn)
+        await central_download_budget.ensure_schema(conn)
+        await bot_index.ensure_schema(conn)
+        await bot_media_jobs.ensure_schema(conn)
+        await bot_target_search.ensure_schema(conn)
+        await bot_manual_harvest.ensure_schema(conn)
+        await bot_direct_jobs.ensure_schema(conn)
     # If a prior boot or live worker detected revocation, refuse to touch TG
     # until the QR re-login flow clears the marker. Stay alive (so /api/health
     # can surface the state) without restart-looping. unless-stopped + this
@@ -7935,6 +8595,10 @@ async def main() -> None:
 
     asyncio.create_task(_ondemand_notify_listener())  # instant thumb/preview wake
     asyncio.create_task(meili_sync_worker())   # HTTPS to local Meili — safe
+    asyncio.create_task(bot_directory_worker())  # anonymous, bounded directory delta
+    asyncio.create_task(bot_candidate_report_worker())  # public names only, shared upload budget
+    asyncio.create_task(bot_pending_promotion_worker())  # local verified aliases only
+    asyncio.create_task(bot_bootstrap_report_worker())  # local-only bot name discovery
     asyncio.create_task(thumb_downloader())    # HTTPS-first, MTProto fallback (gated by THUMB_ONLY)
     asyncio.create_task(preview_downloader())  # HTTPS-only (450px slideshow preview)
     asyncio.create_task(download_worker())     # HTTPS-first for video, MTProto fallback (gated)
@@ -7947,6 +8611,24 @@ async def main() -> None:
         return
 
     asyncio.create_task(on_demand_media_downloader())
+    asyncio.create_task(bot_media_request_worker())
+    asyncio.create_task(bot_target_search_worker())
+    asyncio.create_task(bot_manual_harvest_worker())
+    asyncio.create_task(bot_direct_search_worker())
+    # Bot result links are indexed in bulk; do not start one bot request per
+    # candidate. File resolution is triggered by an actual user/*arr request.
+    asyncio.create_task(bot_media_report_worker())
+    asyncio.create_task(bot_media_download_worker())
+    asyncio.create_task(bot_known_identity_worker())  # subscribed, locally observed public bots only
+    asyncio.create_task(bot_known_source_worker())    # reuse already indexed public messages
+    asyncio.create_task(bot_batch_report_worker())    # digest corroboration; no bot requests
+    asyncio.create_task(bot_index_scan_worker())  # bounded subscribed-source backfill
+    asyncio.create_task(bot_local_source_worker())  # resolve public aliases for this account locally
+    asyncio.create_task(bot_origin_title_backfill_worker())  # local evidence only; no Telegram requests
+    asyncio.create_task(bot_seed_source_worker())  # documented public source, locally verified
+    asyncio.create_task(bot_resource_health_worker())  # independent public-location health checks
+    asyncio.create_task(bot_group_health_worker())  # grouped public-message checks
+    asyncio.create_task(bot_identity_health_worker())  # explicit bot-account deactivation only
     asyncio.create_task(deep_backfill_worker())
     asyncio.create_task(contribute_resources_worker())
     asyncio.create_task(decay_eviction_worker())

@@ -67,8 +67,8 @@ ok("SET sab_cat = COALESCE($2, sab_cat)" in add, "an item already being fetched 
 ok("os.path.exists" in add, "a re-grab fetches again when the file is gone")
 
 # --- QA #55 / #57: feeds ------------------------------------------------------------------------------------
-ok('("ORDER BY " if rss else' in src and "r.posted_at DESC NULLS LAST, r.id DESC" in src, "RSS is newest first, with a tie-breaker")
-ok('("LIMIT 2000" if by_season' in src and "rows = rows[max(0, offset):max(0, offset) + limit_val]" in src,
+ok('if not rss:' in src and "posted_at DESC NULLS LAST,_is_bot,id DESC" in src, "RSS is newest first, with a tie-breaker")
+ok("'LIMIT 2000' if by_season" in src and "rows = rows[max(0, offset):max(0, offset) + limit_val]" in src,
    "a season search pages after filtering")
 
 # --- QA #59: a shared file stays --------------------------------------------------------------------------------
