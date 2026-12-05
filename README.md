@@ -1,7 +1,7 @@
-# tgarr — Telegram, Usenet and the Internet Archive as sources for Sonarr and Radarr
+# tgarr — Telegram, Usenet and Internet Archive indexing, with optional Debrid downloads
 
 > **NZB-tier quality for the few who knew. Telegram-grade reach for the millions who never could.**  
-> Make Telegram channels, Usenet and the Internet Archive look like a Newznab indexer — Sonarr and Radarr discover, grab, and import without knowing the difference.
+> Make Telegram channels, Usenet and the Internet Archive searchable through Newznab. Sonarr and Radarr can also send releases from your own torrent indexers to an optional Debrid download client built into tgarr.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/badge/deploy-docker--compose-2496ED.svg)](docker-compose.yml)
@@ -41,7 +41,7 @@ Not shown, only kept for download: `.lit` `.lrf` `.pdb`, old `.doc` `.xls` `.ppt
 - **NZB indexers** like NZBGeek delivered organized, parsed, high-def releases — but to roughly 200,000 power users globally, behind invite-only communities and $10–80/yr paywalls. A niche craft for the few who knew.
 - **Telegram channels** are where the modern audience already is — 950M+ users, communities for every language, niche, and interest, with files retained indefinitely. The *arr ecosystem has never had a bridge into that layer. Sonarr and Radarr live in a Usenet-shaped tooling world while a billion-user content layer sits beside them, tooling-orphaned.
 
-tgarr takes Telegram's reach and gives it the *arr-stack ergonomics that NZB indexers earned over a decade. Sonarr searches → tgarr returns Newznab XML → on grab, tgarr fetches the file from Telegram → SAB-style import → Jellyfin/Plex picks it up. Usenet and the Internet Archive are searched through the same indexer.
+tgarr takes Telegram's reach and gives it the *arr-stack ergonomics that NZB indexers earned over a decade. Sonarr searches → tgarr returns Newznab XML → on grab, tgarr fetches the file from Telegram → SAB-style import → Jellyfin/Plex picks it up. Usenet and the Internet Archive are searched through the same indexer. Optionally, Sonarr or Radarr can send a release found by an external torrent indexer to tgarr's qBittorrent-compatible download client; tgarr submits it to a configured Debrid provider and downloads the completed files locally. tgarr does not provide that torrent indexer.
 
 ## Three real problems tgarr solves
 
@@ -51,9 +51,9 @@ Every existing Telegram-related self-hosting tool is a stand-alone bot or a Plex
 
 ### 2. BitTorrent shows your address to everybody else
 
-To download with BitTorrent is to join a swarm: every other peer sees your IP address, and you upload to them while you download. Private trackers add a ratio to keep up and an invitation to get first.
+With a direct BitTorrent client, every peer in the swarm can see your IP address, and the client may upload to peers while downloading. Private trackers add a ratio to keep up and an invitation to get first.
 
-**tgarr has no peers.** Nothing is uploaded to anybody, no address is announced, there is no ratio and no invitation. A file comes from Telegram, from your Usenet provider or from archive.org, to your machine and nowhere else.
+**tgarr does not join a peer swarm.** Telegram, Usenet and Internet Archive downloads come to your machine without peer-to-peer sharing. With optional Debrid downloads, tgarr sends the selected torrent or magnet to your chosen provider; that provider handles the torrent job under its own network and account policies. Your local tgarr installation does not seed files to peers.
 
 ### 3. NZB indexers are aging, fragile, and closed
 
@@ -103,10 +103,16 @@ To download with BitTorrent is to join a swarm: every other peer sees your IP ad
 | Invite required | ❌ no | ❌ no | ✅ years to get in | ⚠️ many invite-only |
 | File retention | ✅ permanent | ⚠️ dies when seeders quit | ✅ usually permanent | ✅ 5000+ days |
 | Cost | ✅ free (Premium optional $5/mo) | ✅ free | ✅ free (after invite grind) | ⚠️ $10-80/yr |
-| Plug-and-play *arr | ✅ via tgarr | ⚠️ qBittorrent + jackett | ⚠️ qBittorrent + jackett | ✅ native |
+| *arr connection | ✅ Newznab + SABnzbd-compatible client; optional qBittorrent-compatible Debrid client | ⚠️ qBittorrent + indexer | ⚠️ qBittorrent + indexer | ✅ native |
 | Mass-user accessible | ✅ 950M Telegram users | ❌ tech enthusiasts | ❌ tech enthusiasts | ❌ <200K globally |
 
 ## Quick start
+
+### Optional Debrid downloads
+
+Since 0.5.20, tgarr can act as a qBittorrent-compatible **download client** for Sonarr and Radarr. It accepts the torrent or magnet selected by an indexer, submits it to a configured Real-Debrid, AllDebrid, Premiumize or TorBox account, then downloads the resulting files into tgarr's downloads folder for *arr to import. No local torrent client or seeding is involved.
+
+Debrid does not supply search results. Keep or configure a torrent indexer separately in Sonarr/Radarr; it can be Jackett/Torznab or another indexer that you already use. There is no need to paste releases into tgarr manually. Setup details: [Debrid downloads with Sonarr and Radarr](docs/integration/debrid.md). Existing Newznab and SABnzbd-compatible integrations for Telegram, Usenet and the Internet Archive are unchanged.
 
 **On a computer of your own** (new in 0.5.11) - download one file from the [latest release](https://github.com/tgarrpro/tgarr/releases/latest) and double-click it:
 
