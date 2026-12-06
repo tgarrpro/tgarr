@@ -7175,13 +7175,14 @@ async def debrid_find_settings(request: Request):
         cleaned = "\n".join(debrid_find.clean_feeds(feeds))
     except ValueError:
         return RedirectResponse("/downloads/debrid/find?note=invalid", status_code=303)
+    done = "/settings/debrid" if form.get("back") == "settings" else "/downloads/debrid/find?note=saved"
     async with db_pool.acquire() as conn, conn.transaction():
         await conn.execute("INSERT INTO config(key,value) VALUES('torznab_feeds',$1) "
                            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", cleaned)
         if key.strip():                          # an empty box keeps the key that is saved
             await conn.execute("INSERT INTO config(key,value) VALUES('torznab_key',$1) "
                                "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", key.strip())
-    return RedirectResponse("/downloads/debrid/find?note=saved", status_code=303)
+    return RedirectResponse(done, status_code=303)
 
 
 @app.post("/api/debrid/find/get")
@@ -12939,6 +12940,8 @@ poll();
 async def page_settings_debrid(request: Request):
     cfg = await _debrid_settings()
     base = _base_url(request)
+    async with db_pool.acquire() as conn:
+        _find_feeds, _find_key = await _debrid_find_config(conn)
     cards = []
     for key, label in (('real-debrid','Real-Debrid'),('alldebrid','AllDebrid'),('torbox','TorBox'),
                        ('premiumize','Premiumize')):
@@ -12991,6 +12994,15 @@ async def page_settings_debrid(request: Request):
 <span class="db-msg" style="margin-left:10px;color:var(--muted)"></span>
 <p>{_t("Host and port")}: <code>{html.escape(base)}</code><br/>{_t("URL Base")}: <code>/debrid</code></p>
 <p>{_t("If the download path differs between containers, configure a remote path mapping in Sonarr or Radarr.")}</p></div>
+<div class="db-box"><h3>{_t("Find books and music")}</h3>
+<p>{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>
+<form method="post" action="/api/debrid/find/settings"><input type="hidden" name="back" value="settings"/>
+<div class="db-grid" style="grid-template-columns:1fr">
+<label>{_t("Torznab feed addresses, one per line")}<textarea name="feeds" rows="3" class="db-token" style="height:auto"
+ placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">{html.escape(chr(10).join(_find_feeds))}</textarea></label>
+<label>{_t("API key")}<input name="key" type="password" autocomplete="new-password" placeholder="{_t('Token saved') if _find_key else ''}"/></label>
+</div><button class="btn" type="submit">{_t("Save")}</button>
+ <a href="/downloads/debrid/find" style="margin-left:10px">{_t("Find books and music")} &rarr;</a></form></div>
 <script>
 function dbClear(box){{if(box.checked)box.closest('.db-provider').querySelector('.db-on').checked=false;}}
 function dbToggle(box){{

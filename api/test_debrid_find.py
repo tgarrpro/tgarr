@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 import debrid_find as find
 
 H='ab'*20
@@ -34,14 +35,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    asked.append(url)
    if 'broken' in url: raise OSError('away')
    return 200,None,REPLY
-  results,failed=await find.search([FEED,'http://broken:1/x'],'KEY','music',' some   songs ',get)
+  results,failed=await find.search([FEED,'http://broken:1/x'],'KEY','music',' so   NG ',get)
   self.assertEqual(failed,1)
-  self.assertIn('cat=3000',asked[0]); self.assertIn('q=some+songs',asked[0]); self.assertIn('apikey=KEY',asked[0])
-  self.assertEqual([r['title'] for r in results],['Songs','Poems','By hash'])           # most shared first
+  self.assertIn('cat=3000',asked[0]); self.assertIn('q=so+NG',asked[0]); self.assertIn('apikey=KEY',asked[0])
+  # a site that finds nothing answers with whatever is popular: only what is named for the search is listed
+  self.assertEqual([r['title'] for r in results],['Songs'])
   self.assertIs(find.found(results[0]['token']),results[0]); self.assertEqual(results[0]['kind'],'music')
   self.assertIsNone(find.found('made-up')); self.assertIsNone(find.found(None))
+  self.assertEqual((await find.search([FEED],'KEY','books','something else',get))[0],[])
   for kind,query in (('films','abc'),('books','a'),('books','x'*201)):
    with self.assertRaises(ValueError): await find.search([FEED],'K',kind,query,get)
+
+ async def test_the_most_shared_come_first(self):
+  listed=[dict(title=t,size=1,seeders=n,hash=h*40,magnet='magnet:?xt=urn:btih:'+h*40,link=None,feed=FEED,indexer='')
+          for t,n,h in (('Old songs',3,'b'),('Songs',9,'a'),('Songs again',9,'a'),('Poems',5,'c'))]
+  with patch.object(find,'parse',lambda body,feed:[dict(x) for x in listed]):
+   results,_=await find.search([FEED],'KEY','music','songs',lambda url,*a:(200,None,b''))
+  self.assertEqual([r['title'] for r in results],['Songs','Old songs'])              # and the same torrent once
 
  async def test_what_a_job_is_made_from(self):
   results=find.parse(REPLY,FEED)

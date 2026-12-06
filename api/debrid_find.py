@@ -106,11 +106,14 @@ async def search(feeds,key,kind,query,get=_get):
         return parse(body,feed)
     replies=await asyncio.gather(*(one(feed) for feed in feeds),return_exceptions=True)
     results=[];seen=set();failed=0
+    words=query.casefold().split()
     for reply in replies:
         if isinstance(reply,BaseException): failed+=1; continue
         for result in reply:
             mark=result['hash'] or result['link']
-            if mark in seen: continue
+            # a site that finds nothing may answer with whatever is popular: only what is named for the search is listed
+            name=result['title'].casefold()
+            if mark in seen or not all(word in name for word in words): continue
             seen.add(mark); results.append(result)
     results.sort(key=lambda r:(-(r['seeders'] or 0),r['title']))
     results=results[:200]
