@@ -22,6 +22,10 @@ ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS directory_version BIGINT NOT
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS health_generation BIGINT NOT NULL DEFAULT -1;
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'sfw';
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS verification_scope TEXT NOT NULL DEFAULT 'central';
+CREATE TABLE IF NOT EXISTS bot_index_unsubscribed (
+    account_id BIGINT NOT NULL, bot_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(account_id,bot_id)
+);
 CREATE TABLE IF NOT EXISTS bot_index_bot_aliases (
     alias TEXT PRIMARY KEY,bot_id BIGINT NOT NULL REFERENCES bot_index_bots(bot_id) ON DELETE CASCADE
 );
@@ -156,6 +160,8 @@ def mount(app, get_pool, get_account, get_adult_enabled=None, adult_regex='a^'):
             ''', account, bot_id, adult_enabled, adult_regex)
         if not result:
             raise HTTPException(404, 'not found')
+        async with get_pool().acquire() as conn:
+            await conn.execute('DELETE FROM bot_index_unsubscribed WHERE account_id=$1 AND bot_id=$2', account, bot_id)
         return {'status': 'ok'}
 
     @app.post('/api/bots/{bot_id}/unsubscribe')
@@ -166,5 +172,8 @@ def mount(app, get_pool, get_account, get_adult_enabled=None, adult_regex='a^'):
         if bot_id <= 0 or bot_id >= 2**63:
             raise HTTPException(404, 'not found')
         async with get_pool().acquire() as conn:
-            await conn.execute('DELETE FROM bot_index_subscriptions WHERE account_id=$1 AND bot_id=$2', account, bot_id)
+            # remembered: a bot that is still in the account's Telegram chats is not followed
+            # again by the next look at the chat list
+            await conn.execute('''WITH gone AS (DELETE FROM bot_index_subscriptions WHERE account_id=$1 AND bot_id=$2)
+                INSERT INTO bot_index_unsubscribed(account_id,bot_id) VALUES($1,$2) ON CONFLICT DO NOTHING''', account, bot_id)
         return {'status': 'ok'}

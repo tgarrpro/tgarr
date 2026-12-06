@@ -52,10 +52,15 @@ async def reconcile(conn, account_id, dialogs, complete):
                                account_id,list(unique))
             await conn.execute('''DELETE FROM bot_index_subscriptions WHERE account_id=$1 AND dialog_managed
                 AND bot_id<>ALL($2::bigint[])''',account_id,list(unique))
+            # a bot that left the chat list starts afresh if it ever comes back
+            await conn.execute('DELETE FROM bot_index_unsubscribed WHERE account_id=$1 AND bot_id<>ALL($2::bigint[])',
+                               account_id,list(unique))
             await conn.execute('''DELETE FROM bot_index_bots b WHERE b.verification_scope='local'
                 AND NOT EXISTS(SELECT 1 FROM bot_account_dialogs d WHERE d.bot_id=b.bot_id)
                 AND NOT EXISTS(SELECT 1 FROM bot_index_subscriptions s WHERE s.bot_id=b.bot_id)''')
         await conn.execute('''INSERT INTO bot_index_subscriptions(account_id,bot_id,dialog_managed)
             SELECT d.account_id,d.bot_id,true FROM bot_account_dialogs d
             JOIN bot_index_bots b ON b.bot_id=d.bot_id AND b.verified AND b.health='live'
-            WHERE d.account_id=$1 ON CONFLICT(account_id,bot_id) DO NOTHING''',account_id)
+            WHERE d.account_id=$1
+              AND NOT EXISTS(SELECT 1 FROM bot_index_unsubscribed u WHERE u.account_id=d.account_id AND u.bot_id=d.bot_id)
+            ON CONFLICT(account_id,bot_id) DO NOTHING''',account_id)

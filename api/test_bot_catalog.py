@@ -28,6 +28,7 @@ class Client:
 class DB:
     def __init__(self):
         self.choices = set()
+        self.unfollowed = set()
     def acquire(self): return self
     async def __aenter__(self): return self
     async def __aexit__(self, *args): pass
@@ -36,7 +37,12 @@ class DB:
         self.choices.add((account, bot))
         return bot
     async def execute(self, sql, account, bot):
+        if sql.lstrip().startswith('DELETE FROM bot_index_unsubscribed'):   # following again forgets the note
+            self.unfollowed.discard((account, bot))
+            return
+        assert 'DELETE FROM bot_index_subscriptions' in sql and 'INSERT INTO bot_index_unsubscribed' in sql
         self.choices.discard((account, bot))
+        self.unfollowed.add((account, bot))
 
 
 class Catalog(unittest.IsolatedAsyncioTestCase):
@@ -57,6 +63,11 @@ class Catalog(unittest.IsolatedAsyncioTestCase):
         self.account = 123
         await self.client.post('/api/bots/42/unsubscribe')
         self.assertEqual(self.db.choices, set())
+        # remembered, so that a bot still in the account's chats is not followed again on its own
+        self.assertIn((123, 42), self.db.unfollowed)
+        await self.client.post('/api/bots/42/subscribe')
+        self.assertEqual(self.db.choices, {(123, 42)})
+        self.assertNotIn((123, 42), self.db.unfollowed)
 
     async def test_no_account_or_unknown_bot(self):
         self.assertEqual((await self.client.post('/api/bots/99/subscribe')).status_code, 404)
