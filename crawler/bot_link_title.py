@@ -12,6 +12,8 @@ _EPISODE=re.compile(
     rf'^(?P<head>.+?)(?:\s+{_TAG}?\s*(?P<bare>\d{{1,3}})(?:\s+{_TAG})?'
     rf'|\s*第\s*(?P<nth>\d{{1,4}})\s*[集话話期](?:\s+{_TAG})?'
     rf'|[ ._-]+S(?P<season>\d{{1,2}})[ ._-]*E(?P<sxe>\d{{1,4}}))\s*$',re.I)
+# a release name: Some.Show.S01E02.1080p
+_SCENE=re.compile(r'^(?P<head>.+?)[ ._-]+S(?P<season>\d{1,2})[ ._-]*E(?P<sxe>\d{1,4})(?:[ ._-].*)?$',re.I)
 _SEASON=re.compile(r'^(?P<head>.+?)\s*第\s*(?P<n>[0-9一二三四五六七八九十两]{1,3})\s*季\s*$')
 _YEAR=re.compile(r'[\s.(（]*(?:19|20)\d{2}[)）]?\s*$')
 _BRACKET=re.compile(r'^《(?P<name>[^《》]{1,120})》(?P<tags>(?:\s+\S+)*)\s*$')
@@ -44,11 +46,12 @@ def parse(title):
     A range ("第1-4集") is several episodes in one file and is not one episode. A four-digit
     number alone is a year, not an episode."""
     if not isinstance(title,str) or len(title)>300: return None
-    match=_EPISODE.match(title.strip())
+    match=_SCENE.match(title.strip()) or _EPISODE.match(title.strip())
     if not match: return None
-    head=match.group('head').strip(); season=1
-    episode=int(match.group('bare') or match.group('nth') or match.group('sxe'))
-    if match.group('season'): season=int(match.group('season'))
+    found=match.groupdict()
+    head=found['head'].strip(); season=1
+    episode=int(found.get('bare') or found.get('nth') or found['sxe'])
+    if found.get('season'): season=int(found['season'])
     else:
         named=_SEASON.match(head)
         if named:

@@ -9,7 +9,7 @@ class Tests(unittest.TestCase):
          '三国演义 46 动漫':('三国演义',1,46),'新人歌手曹政奭 第6集':('新人歌手曹政奭',1,6),
          '一路向暖第1季 8':('一路向暖',1,8),'海豹突击队 第二季 第1集':('海豹突击队',2,1),
          '功夫熊猫：命运之爪 第一季 1':('功夫熊猫：命运之爪',1,1),'某剧 第十二季 3':('某剧',12,3),
-         'Some Show S02E05':('Some Show',2,5)}
+         'Some Show S02E05':('Some Show',2,5),'Example.Show.S01E02.1080p':('Example.Show',1,2)}
   for title,(series,season,episode) in cases.items():
    self.assertEqual(t.parse(title),{'series':series,'season':season,'episode':episode},title)
 
