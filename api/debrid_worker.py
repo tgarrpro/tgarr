@@ -110,6 +110,9 @@ async def poll_once(pool,provider,binding=None):
         manifest=debrid_manifest.parse_info(raw,provider_id,info_hash)
         name=manifest['name']
         state=manifest['status']; files=manifest['files']
+        if manifest['progress'] is not None and state not in ('downloaded','magnet_error','error','virus','dead'):
+            async with pool.acquire() as conn:
+                await debrid_jobs.note_progress(conn,info_hash,provider_id,manifest['progress'])
         if state in ('magnet_error','error','virus','dead'): return await finish('failed')
         if state=='waiting_files_selection':
             if not files: return await finish('waiting',300)
@@ -141,6 +144,39 @@ async def poll_once(pool,provider,binding=None):
         # Info can be retried. Selection may have succeeded even if its reply
         # was lost; the next attempt always reads status first.
         return await finish('waiting',300)
+
+
+async def reclaim_once(pool,provider,binding=None):
+    """Give back one download slot that a dead torrent or a removed job is holding."""
+    remove=getattr(provider,'remove',None)
+    if remove is None: return 'idle'
+    async with pool.acquire() as conn:
+        gone=await debrid_jobs.claim_abandoned(conn,binding)
+    if gone:
+        try:
+            await remove(gone['provider_id'])
+        except Exception:
+            return 'waiting'                                   # tried again in an hour
+        async with pool.acquire() as conn:
+            await debrid_jobs.released(conn,gone['info_hash'],gone['provider_id'])
+        log.info('[debrid] %s: removed here, taken off the provider as well',gone['info_hash'][:8])
+        return 'released'
+    async with pool.acquire() as conn:
+        job=await debrid_jobs.claim_stalled(conn,binding)
+    if not job: return 'idle'
+    info_hash,provider_id=job['info_hash'],job['provider_id']
+    try:
+        await remove(provider_id)
+    except Exception:
+        async with pool.acquire() as conn:
+            await debrid_jobs.poll_outcome(conn,info_hash,provider_id,'waiting',3600)
+        return 'waiting'
+    async with pool.acquire() as conn:
+        state=await debrid_jobs.poll_outcome(conn,info_hash,provider_id,'failed') or 'stale'
+    log.warning('[debrid] %s: the provider got no further than %d%% in %d hours (nobody is sharing it); '
+                'taken off the provider so its slot is free - add another release',
+                info_hash[:8],int(job['provider_progress'] or 0),job['hours'] or 0)
+    return state
 
 
 class _TransferStop:

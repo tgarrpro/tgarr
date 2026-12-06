@@ -66,4 +66,7 @@ def parse_info(value,provider_id,info_hash):
     name=value.get('filename')
     if not isinstance(name,str) or not name.strip() or len(name)>500 or any(ord(c)<32 or ord(c)==127 for c in name):
         name=None
-    return {'status':value['status'],'files':result,'links':links,'name':name}
+    # how far the provider itself has got, in percent, where it says so
+    progress=value.get('progress')
+    progress=float(progress) if type(progress) in (int,float) and 0<=progress<=100 else None
+    return {'status':value['status'],'files':result,'links':links,'name':name,'progress':progress}
