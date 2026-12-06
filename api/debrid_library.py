@@ -56,6 +56,12 @@ async def record(conn,info_hash,provider_id,files):
     return total if done else None
 
 
+def _path_order(path):
+    """Folder by folder, by name, with numbers in their own order: issue 9 before issue 10."""
+    return [[(0,int(part),'') if part.isdigit() else (1,0,part) for part in re.split(r'(\d+)',piece.casefold()) if part]
+            for piece in path.split('/')]
+
+
 async def listing(conn,info_hash):
     if not isinstance(info_hash,str) or not _HASH.fullmatch(info_hash): return None
     row=await conn.fetchrow('''SELECT name,category,state,files,chosen,awaiting_choice FROM debrid_jobs
@@ -64,6 +70,7 @@ async def listing(conn,info_hash):
     keep=set(_files(row['chosen'])) if row['chosen'] is not None else None
     files=[{'path':f['path'],'size':f['size'],'chosen':keep is None or f['path'] in keep,
             'shown':bool(localfiles.classify(f['path'],known_only=True))} for f in _files(row['files'])]
+    files.sort(key=lambda f:_path_order(f['path']))        # the provider's own order means nothing to a reader
     return {'name':row['name'] or info_hash,'category':row['category'],'awaiting':bool(row['awaiting_choice']) and row['state']=='ready',
             'files':files}
 

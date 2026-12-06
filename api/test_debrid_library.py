@@ -14,6 +14,11 @@ class Pool:
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+ def test_a_pack_is_listed_by_path_with_numbers_in_order(self):
+  paths=['P/Videos/b.flv','P/Issue 10.pdf','P/issue 9.pdf','P/UK/Edition - 39.pdf','P/UK/Edition - 38.pdf','P/a.jpg']
+  self.assertEqual(sorted(paths,key=lib._path_order),
+                   ['P/a.jpg','P/issue 9.pdf','P/Issue 10.pdf','P/UK/Edition - 38.pdf','P/UK/Edition - 39.pdf','P/Videos/b.flv'])
+
  def test_only_tgarr_categories_are_shelved(self):
   self.assertEqual(lib.root_of('books'),'debrid')
   self.assertEqual(lib.root_of('books-18'),'debrid18')
