@@ -7144,22 +7144,24 @@ async def debrid_find_page(kind: str = "books", q: str = "", note: str = ""):
         banner += f'<p class="pill bad">{problem}</p>'
     if failed:
         banner += f'<p class="muted">{failed} {_t("feeds did not answer")}</p>'
-    setup = (f'<details{"" if feeds else " open"}><summary>{_t("Your own Jackett or Prowlarr")}</summary>'
+    setup = (f'<details class="dbf-box"{"" if feeds else " open"}><summary>{_t("Your own Jackett or Prowlarr")}</summary>'
              f'<p class="muted">{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>'
-             f'<form method="post" action="/api/debrid/find/settings" style="display:grid;gap:8px;max-width:720px">'
+             f'<form method="post" action="/api/debrid/find/settings" style="display:grid;gap:14px;max-width:720px">'
              f'<label>{_t("Torznab feed addresses, one per line")}'
-             f'<textarea name="feeds" rows="3" style="width:100%" placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">'
+             f'<textarea name="feeds" rows="3" class="dbf-field" placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">'
              f'{html.escape(chr(10).join(feeds))}</textarea></label>'
-             f'<label>{_t("API key")} <input type="password" name="key" autocomplete="off" '
+             f'<label>{_t("API key")}<input type="password" name="key" autocomplete="new-password" class="dbf-field" '
              f'placeholder="{esc(_t("Token saved") if key else "")}"></label>'
              f'<div><button class="btn" type="submit">{_t("Save")}</button></div></form></details>')
     form = ("" if not feeds else
-            f'<form method="get" action="/downloads/debrid/find" class="dbf-bar"><select name="kind">{options}</select>'
-            f'<input type="search" name="q" value="{esc(q)}" minlength="2" maxlength="200" required style="flex:1;min-width:200px">'
+            f'<form method="get" action="/downloads/debrid/find" class="dbf-bar"><select name="kind" class="dbf-field">{options}</select>'
+            f'<input type="search" name="q" value="{esc(q)}" minlength="2" maxlength="200" required autofocus class="dbf-field" style="flex:1;min-width:200px">'
             f'<button class="btn primary" type="submit">{_t("Search")}</button></form>')
     body = ('<style>.dbf-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding:7px 4px;'
             'border-bottom:1px solid var(--line,#8883);align-items:center}.dbf-name{overflow-wrap:anywhere}'
-            '.dbf-size{white-space:nowrap;opacity:.7}.dbf-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0}</style>'
+            '.dbf-size{white-space:nowrap;opacity:.7}.dbf-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 0}'
+            '.dbf-field{box-sizing:border-box;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}textarea.dbf-field{height:auto;width:100%;line-height:1.45;resize:vertical}.dbf-field:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.dbf-box{margin-top:28px;padding:16px 18px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}.dbf-box summary{cursor:pointer;font-weight:600}.dbf-box label{display:flex;flex-direction:column;gap:6px;color:var(--muted)}'
+            '</style>'
             f'<h2 class="section">{_t("Find books and music")}</h2>{banner}{form}{rows}{setup}')
     return HTMLResponse(_layout("Debrid", "/downloads", body), headers={"Cache-Control": "no-store"})
 
@@ -7231,7 +7233,7 @@ async def debrid_files_page(info_hash: str):
     if pack["awaiting"]:
         controls = (f'<div class="dbf-bar"><button type="button" class="btn" onclick="dbfAll(true)">{_t("select all")}</button>'
                     f'<button type="button" class="btn" onclick="dbfAll(false)">{_t("select none")}</button>'
-                    f'<input type="search" id="dbf-q" placeholder="{_t("filter")}" oninput="dbfFilter()">'
+                    f'<input type="search" id="dbf-q" class="dbf-field" placeholder="{_t("filter")}" oninput="dbfFilter()">'
                     f'<span id="dbf-sum" class="muted"></span>'
                     f'<button type="submit" class="btn primary">{_t("fetch the chosen files")}</button></div>')
     else:
@@ -7239,7 +7241,9 @@ async def debrid_files_page(info_hash: str):
     body = (f'<style>.dbf-row{{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:10px;padding:7px 4px;'
             f'border-bottom:1px solid var(--line,#8883);align-items:center}}.dbf-name{{overflow-wrap:anywhere}}'
             f'.dbf-size{{white-space:nowrap;opacity:.7}}.dbf-bar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;'
-            f'position:sticky;top:0;background:var(--bg,#fff);padding:8px 0;z-index:2}}</style>'
+            f'position:sticky;top:0;background:var(--bg,#fff);padding:8px 0;z-index:2}}'
+            f'.dbf-field{{box-sizing:border-box;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;'
+            f'background:var(--surface);color:var(--fg);font:inherit}}</style>'
             f'<h2 class="section">{html.escape(pack["name"])}</h2>{head}'
             f'<form method="post" action="/api/debrid/files/{html.escape(info_hash.lower())}">{controls}'
             f'<div id="dbf-list">{"".join(rows)}</div></form>'
