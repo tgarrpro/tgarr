@@ -118,6 +118,47 @@ async def reserve_wire(conn,wire,limit):
     except NoShare:
         return False
 
+# A registry from before the durable protocol (it answers 404 to /usenet/capabilities) still
+# takes whole-window reports, as it did for 0.5.19. Those are not chunked or resumable, so the
+# daily share is enforced around them: no window is taken unless LEGACY_FLOOR of today's share
+# is still free, and what was sent is charged afterwards. One day's Usenet upload to such a
+# registry is therefore at most the share plus one window's report.
+LEGACY_FLOOR=64*1024
+
+
+def eligible(windows,durable):
+    """The leased windows this install may read: with the durable protocol only those that
+    carry a grant; with an older registry every one."""
+    if not isinstance(windows,list):return []
+    windows=[w for w in windows if isinstance(w,dict)]
+    if not durable:return windows
+    return [w for w in windows if isinstance(w.get('report_grant'),str) and w['report_grant']]
+
+
+async def legacy_room(conn,limit):
+    """Bytes of today's Usenet share that are still free."""
+    import upload_budget
+    if type(limit) is not int or not 0<=limit<=2**40:raise ValueError('invalid budget')
+    used=await conn.fetchval("""SELECT reserved_bytes FROM usenet_upload_budget
+        WHERE utc_day=(now() AT TIME ZONE 'UTC')::date""") or 0
+    return max(0,min(limit//4-used,await upload_budget.remaining(conn,limit)))
+
+
+async def legacy_charge(conn,sent,limit):
+    """Count a report that has already left against both budgets, up to what they have left
+    (the bytes are gone either way; the counters must never pass their ceilings)."""
+    import upload_budget
+    if type(sent) is not int or sent<0:raise ValueError('invalid size')
+    async with conn.transaction():
+        await conn.execute('SELECT pg_advisory_xact_lock($1)',825013746642)
+        amount=min(sent,await legacy_room(conn,limit))
+        if amount<=0 or not await upload_budget.reserve(conn,amount,limit):return 0
+        await conn.execute("""INSERT INTO usenet_upload_budget(utc_day,reserved_bytes)
+            VALUES((now() AT TIME ZONE 'UTC')::date,$1::bigint)
+            ON CONFLICT(utc_day) DO UPDATE SET reserved_bytes=usenet_upload_budget.reserved_bytes+$1""",amount)
+    return amount
+
+
 def decode(wire):
     import zlib
     if not isinstance(wire,bytes) or not 0<len(wire)<=MAX_CHUNK:raise ValueError('invalid report wire')

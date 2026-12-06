@@ -10926,33 +10926,35 @@ def _usenet_index_window(cfg: dict, w: dict, budget: int = 0) -> dict:
 
 
 async def _usenet_durable_capability():
-    """Probe infrequently; old registries are never given unbounded reports."""
+    """Probe infrequently. True: the registry speaks the durable protocol. False: it said so
+    itself (404 - a registry from before it). None: it could not be asked - nothing is assumed."""
     import central_download_budget as budget
     now=int(time.time())
     async with db_pool.acquire() as conn:
         cached=await conn.fetchval("SELECT value FROM config WHERE key='usenet_durable_capability'") or ''
     try:
         stamp,value=cached.split('|',1);stamp=int(stamp)
-        if 0<=now-stamp<21600:return value=='1'
+        if 0<=now-stamp<(21600 if value in ('0','1') else 3600):return {'1':True,'0':False}.get(value)
     except (ValueError,TypeError):pass
     # Capability checks are background work; spread fresh installations and
     # mass upgrades instead of hitting the registry at the same instant.
     import random
     await asyncio.sleep(random.uniform(0,1800))
-    supported=False
+    supported=None
     try:
         async with db_pool.acquire() as conn:
             token=await budget.reserve(conn,budget.daily_limit(os.environ.get('TGARR_CENTRAL_DOWNLOAD_DAILY_BYTES')))
-        if token is None:return False
+        if token is None:return None
         supported,wire=await asyncio.to_thread(usenet_client.capabilities,UPDATE_REGISTRY_URL)
         try:
             async with db_pool.acquire() as conn:await budget.settle(conn,token,wire)
         except Exception:pass
     except Exception:
-        supported=False
+        supported=None
     async with db_pool.acquire() as conn:
         await conn.execute("""INSERT INTO config(key,value) VALUES('usenet_durable_capability',$1)
-            ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()""",str(now)+'|'+('1' if supported else '0'))
+            ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()""",
+            str(now)+'|'+{True:'1',False:'0'}.get(supported,'?'))
     return supported
 
 
@@ -10994,10 +10996,20 @@ async def _usenet_index_worker():
             if upload_limit//4 < 4096:
                 await asyncio.sleep(21600)
                 continue
-            if not await _usenet_durable_capability():
-                logu.info("[usenet-index] durable reporting unavailable; background contribution deferred")
-                await asyncio.sleep(21600)
+            # A registry from before the durable protocol still takes whole-window reports, as it did
+            # for 0.5.19: the shared index goes on with those, inside the same daily share.
+            durable = await _usenet_durable_capability()
+            if durable is None:
+                _UN_INDEX["state"] = "waiting for the registry"
+                await asyncio.sleep(3600)
                 continue
+            if not durable:
+                async with db_pool.acquire() as conn:
+                    room = await usenet_outbox.legacy_room(conn, upload_limit)
+                if room < usenet_outbox.LEGACY_FLOOR:
+                    _UN_INDEX["state"] = "today's share of the upload allowance is used"
+                    await asyncio.sleep(1800)
+                    continue
             if not await _usenet_ready():
                 _UN_INDEX["state"] = "the news server is not answering"
                 await asyncio.sleep(300)
@@ -11023,9 +11035,8 @@ async def _usenet_index_worker():
             wins = await asyncio.to_thread(usenet_client.lease, UPDATE_REGISTRY_URL, uuid_, TGARR_VERSION, cfg["host"], None,
                                            budget, sorted(own))
             wins = [x for x in wins if x.get("grp") in own]
-            # A grant is required for durable, budgeted submission; never
-            # fall back to an unbounded legacy report if support changes.
-            wins = [x for x in wins if isinstance(x.get('report_grant'),str) and x['report_grant']]
+            # With the durable protocol a grant is required; an older registry hands out none.
+            wins = usenet_outbox.eligible(wins, durable)
             # A window that could not be read is left alone for six hours. The registry gives
             # back what an install still holds, so without this one bad window was handed out
             # again every ten minutes and nothing else was ever read.
@@ -11056,6 +11067,25 @@ async def _usenet_index_worker():
                 for key in ("usenet_today", "usenet_index_today"):
                     await _usenet_count(conn, key, day, n_read)
             kept = await _usenet_keep(res["cards"], cfg.get("host"))      # read here: this server's numbers
+            if not durable:
+                sent = []
+                try:
+                    out = await asyncio.to_thread(
+                        usenet_client.report, UPDATE_REGISTRY_URL, uuid_, TGARR_VERSION, cfg["host"], w["id"],
+                        res["stats"], res["posters"], [{k: v for k, v in c.items() if k != "grp"} for c in res["cards"]],
+                        res["empty"], sent)
+                finally:
+                    if sent:                           # whatever left is counted, also when a later call failed
+                        async with db_pool.acquire() as conn:
+                            await usenet_outbox.legacy_charge(conn, sum(sent), upload_limit)
+                _UN_INDEX.update(state="idle", last={"window": w["id"], "grp": w["grp"], "mode": w["mode"],
+                    "cards": len(res["cards"]), "kept": kept, "accepted": out["accepted"], "refused": out["refused"],
+                    "stats": res["stats"], "at": time.time()})
+                logu.info("[usenet-index] window %s done: %s headers, %s cards, registry took %s, refused %s (%d KB sent)",
+                          w["id"], f"{res['stats']['headers']:,}", len(res["cards"]), out["accepted"], out["refused"],
+                          sum(sent) // 1024)
+                await asyncio.sleep(5)
+                continue
             wires=await asyncio.to_thread(usenet_outbox.build,uuid_,TGARR_VERSION,
                 usenet_client.provider_key(cfg['host']),w['id'],w['report_grant'],res['stats'],res['posters'],
                 [{k:v for k,v in card.items() if k!='grp'} for card in res['cards']],res['empty'],

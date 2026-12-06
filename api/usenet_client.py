@@ -32,13 +32,15 @@ def provider_key(host: str) -> str:
     return hashlib.sha256(dom.encode()).hexdigest()[:16]
 
 
-def _call(base: str, path: str, body=None, query=None, timeout: int = 60) -> dict:
+def _call(base: str, path: str, body=None, query=None, timeout: int = 60, sent=None) -> dict:
     url = base.rstrip("/") + path + ("?" + urllib.parse.urlencode(query) if query else "")
     headers = {"User-Agent": "tgarr/usenet-index", "Accept": "application/json", "Accept-Encoding": "gzip"}
     data = None
     if body is not None:
         data = gzip.compress(json.dumps(body, separators=(",", ":")).encode())
         headers.update({"Content-Type": "application/json", "Content-Encoding": "gzip"})
+        if sent is not None:
+            sent.append(len(data))                 # what goes out is counted before it leaves
     req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         result = central_response.read_json(r)
@@ -119,15 +121,16 @@ def pages(cards: list, size: int = 2000):
 
 
 def report(base: str, instance_uuid: str, version: str, host: str, window_id: int, stats: dict, posters: list,
-           cards: list, empty: bool = False) -> dict:
-    """Hand in one window, in as many calls as it takes. Returns the totals the registry gave."""
+           cards: list, empty: bool = False, sent=None) -> dict:
+    """Hand in one window, in as many calls as it takes. Returns the totals the registry gave.
+    `sent`, when given, is a list that receives the size of every request body."""
     total = {"accepted": 0, "refused": {}}
     first = True
     for chunk, more in pages(cards):
         out = _call(base, "/api/v1/usenet/report", {
             "instance_uuid": instance_uuid, "tgarr_version": version, "provider_key": provider_key(host),
             "window_id": window_id, "stats": stats if first else {}, "posters": posters if first else [],
-            "cards": chunk, "more": more, "empty": empty and not cards}, timeout=180)
+            "cards": chunk, "more": more, "empty": empty and not cards}, timeout=180, sent=sent)
         if out.get("status") != "ok":
             raise RuntimeError(out.get("message") or "the registry did not take the report")
         total["accepted"] += out.get("accepted", 0)
