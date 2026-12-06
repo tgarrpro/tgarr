@@ -133,6 +133,7 @@ async def main():
   assert (row['state'],row['provider_id'])==('pending',None)
   # held in the provider's own queue: it waits there as long as it takes, is never sent again,
   # and is adopted when the provider starts it
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE state NOT IN ('completed','failed','deleted')")
   hq='6'*40
   await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+hq)
   assert (await jobs.claim(c))['info_hash']==hq
