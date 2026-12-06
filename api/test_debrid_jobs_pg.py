@@ -44,7 +44,7 @@ async def main():
      'files':[{'id':1,'path':'/Example/episode.mkv','bytes':100,'selected':1}],
      'links':['https://files.example/link']}
    async def unrestrict(self,link): return {'filesize':100,'download':'https://files.example/download'}
-  def transfer(url,output,expected_size):
+  def transfer(url,output,expected_size,stop=None,**resume):
    assert expected_size==100
    return output.write(b'x'*100)
   with tempfile.TemporaryDirectory() as root:
@@ -98,6 +98,67 @@ async def main():
   assert (await jobs.claim(c,other))['info_hash']==h6
   assert await jobs.reject_and_reassign(c,h6,other,[first,other])=='failed'
   assert await jobs.claim(c,first) is None and await jobs.claim(c,other) is None
-  print('PASS: local deduplication and ambiguous provider-add recovery')
+  # an uncertain add is not left waiting for ever
+  state=lambda x:c.fetchval('SELECT state FROM debrid_jobs WHERE info_hash=$1',x)
+  async def look(x,**seen):
+   await c.execute("UPDATE debrid_jobs SET retry_after=NULL WHERE info_hash=$1",x)
+   assert (await jobs.claim_ambiguous(c))['info_hash']==x
+   return await jobs.reconcile_result(c,x,**seen)
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE state NOT IN ('completed','failed','deleted')")
+  h7='7'*40
+  await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h7)
+  assert (await jobs.claim(c))['info_hash']==h7
+  await jobs.recover(c)                                  # stopped mid-add: uncertain
+  assert await look(h7,absent=True)=='ambiguous'         # not in the list once: may only be late
+  assert await c.fetchval('SELECT retry_after>now() FROM debrid_jobs WHERE info_hash=$1',h7)
+  assert await look(h7,absent=True)=='pending'           # still not there a quarter of an hour on: send it again
+  assert (await jobs.claim(c))['info_hash']==h7
+  assert await jobs.provider_added(c,h7,'SECOND')
+  assert await c.fetchval('SELECT attempts FROM debrid_jobs WHERE info_hash=$1',h7)==0
+  h8='8'*40
+  await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h8)
+  assert (await jobs.claim(c))['info_hash']==h8
+  await jobs.recover(c)
+  for n in range(jobs.MAX_RECONCILES-1):                 # a provider whose list cannot be read
+   assert await look(h8)=='ambiguous',n
+  assert await look(h8)=='failed'
+  assert await jobs.claim_ambiguous(c) is None
+  # adding a failed job again is a fresh attempt, also after it was removed
+  assert await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h8)==h8
+  row=await c.fetchrow('SELECT state,provider_id,attempts FROM debrid_jobs WHERE info_hash=$1',h8)
+  assert (row['state'],row['provider_id'],row['attempts'])==('pending',None,0)
+  await c.execute("UPDATE debrid_jobs SET state='deleted',deleted_previous_state='failed',provider_id='GONE' WHERE info_hash=$1",h8)
+  assert await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h8)==h8
+  row=await c.fetchrow('SELECT state,provider_id FROM debrid_jobs WHERE info_hash=$1',h8)
+  assert (row['state'],row['provider_id'])==('pending',None)
+  try:
+   await jobs.reconcile_result(c,h8,'X',absent=True)
+   raise AssertionError('a job cannot be both found and absent')
+  except ValueError: pass
+  # a download that keeps failing is given up, and says so
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE state NOT IN ('completed','failed','deleted')")
+  h9='9'*40
+  await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h9)
+  await c.execute("UPDATE debrid_jobs SET state='ready',provider_id='DL',total_bytes=100 WHERE info_hash=$1",h9)
+  class Broken(DownloadProvider):
+   async def info(self,provider_id,expected_hash=None):
+    return {'id':provider_id,'hash':h9,'status':'downloaded','files':[{'id':1,'path':'/a.mkv','bytes':100,'selected':1}],
+     'links':['https://files.example/link']}
+  def broken(url,output,expected_size,stop=None,**resume): raise OSError('disk full')
+  import logging
+  seen=[]
+  class Catch(logging.Handler):
+   def emit(self,record): seen.append(record.getMessage())
+  logging.getLogger('tgarr').addHandler(Catch())
+  with tempfile.TemporaryDirectory() as root:
+   for n in range(jobs.MAX_DOWNLOADS-1):
+    assert await debrid_worker.download_once(Pool(),Broken(),root,broken)=='ready',n
+    assert await jobs.claim_download(c) is None           # not before its quarter of an hour
+    await c.execute("UPDATE debrid_jobs SET retry_after=NULL WHERE info_hash=$1",h9)
+   assert await debrid_worker.download_once(Pool(),Broken(),root,broken)=='failed'
+  assert await jobs.claim_download(c) is None
+  assert len(seen)==jobs.MAX_DOWNLOADS and 'Error)' in seen[0] and 'given up' in seen[-1],seen
+  assert not any('files.example' in line or 'a.mkv' in line for line in seen)
+  print('PASS: local deduplication, bounded recovery of uncertain adds and failing downloads')
  finally: await c.close()
 asyncio.run(main())

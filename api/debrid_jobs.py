@@ -19,6 +19,7 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS deleted_previous_state TEXT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'real-debrid';
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS account_fingerprint TEXT;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -29,6 +30,11 @@ CREATE TABLE IF NOT EXISTS debrid_job_attempts (
 );
 '''
 _ID=re.compile(r'^[A-Za-z0-9_-]{1,384}$')
+# An add that may or may not have reached the provider is looked for this many times, fifteen
+# minutes apart, before the job is given up as failed (it can then be added again by hand or
+# by Sonarr/Radarr). A download that keeps failing is given up after MAX_DOWNLOADS tries.
+MAX_RECONCILES=8
+MAX_DOWNLOADS=5
 
 
 async def ensure_schema(conn):
@@ -62,16 +68,21 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
             previous=(existing['provider'],existing['account_fingerprint'])
             if binding is not None and previous!=binding and (allowed_bindings is None or previous not in allowed_bindings):
                 raise ValueError('job belongs to a different provider account')
-            if existing['state']=='deleted':
+            was_failed=existing['state']=='failed' or (existing['state']=='deleted' and existing['deleted_previous_state']=='failed')
+            if existing['state']=='deleted' or was_failed:
                 active=await conn.fetchval("SELECT count(*) FROM debrid_jobs WHERE state NOT IN ('completed','failed','deleted')")
                 if active>=200: raise ValueError('queue full')
                 # Preserve uncertain provider submissions: re-adding must not
-                # create a duplicate remote job after an ambiguous add.
-                state=('ambiguous' if existing['deleted_previous_state']=='ambiguous' else
+                # create a duplicate remote job after an ambiguous add. A job
+                # that failed is different: adding it again is asking for a
+                # fresh attempt, and the provider job it had is not reused.
+                state=('pending' if was_failed else
+                       'ambiguous' if existing['deleted_previous_state']=='ambiguous' else
                        'waiting' if existing['provider_id'] else 'pending')
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
+                    provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
-                    updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state)
+                    updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
                 await conn.execute('DELETE FROM debrid_job_attempts WHERE info_hash=$1',info_hash)
             return info_hash
         active=await conn.fetchval("SELECT count(*) FROM debrid_jobs WHERE state NOT IN ('completed','failed','deleted')")
@@ -99,7 +110,7 @@ async def claim(conn,binding=None):
 async def provider_added(conn,info_hash,provider_id):
     if not isinstance(info_hash,str) or not re.fullmatch('[0-9a-f]{40}',info_hash): raise ValueError('invalid hash')
     if not isinstance(provider_id,str) or not _ID.fullmatch(provider_id): raise ValueError('invalid provider id')
-    return bool(await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,state='waiting',updated_at=now()
+    return bool(await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,state='waiting',attempts=0,updated_at=now()
         WHERE info_hash=$1 AND state='adding' AND provider_id IS NULL RETURNING info_hash''',info_hash,provider_id))
 
 
@@ -161,14 +172,29 @@ async def claim_ambiguous(conn,binding=None):
           ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash''',provider,fingerprint)
 
 
-async def reconcile_result(conn,info_hash,provider_id=None):
+async def reconcile_result(conn,info_hash,provider_id=None,absent=False):
+    """What one look at the provider's list showed.
+
+    provider_id: exactly one job of this hash is there - it is adopted.
+    absent: the whole list was read and the hash is not in it. Seen twice (so at least
+      fifteen minutes after the uncertain add) the add is known not to have arrived, and
+      the job is submitted again.
+    neither: still unknown (the list could not be read, was too long, or had the hash more
+      than once). After MAX_RECONCILES looks the job is failed instead of waiting for ever.
+    """
     if not isinstance(info_hash,str) or not re.fullmatch('[0-9a-f]{40}',info_hash): raise ValueError('invalid hash')
     if provider_id is not None and (not isinstance(provider_id,str) or not _ID.fullmatch(provider_id)):
         raise ValueError('invalid provider id')
+    if type(absent) is not bool or (absent and provider_id is not None): raise ValueError('invalid reconciliation')
     return await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,
-        state=CASE WHEN $2::text IS NULL THEN 'ambiguous' ELSE 'waiting' END,
-        retry_after=CASE WHEN $2::text IS NULL THEN now()+interval '15 minutes' ELSE NULL END,updated_at=now()
-        WHERE info_hash=$1 AND state='reconciling' AND provider_id IS NULL RETURNING state''',info_hash,provider_id)
+        state=CASE WHEN $2::text IS NOT NULL THEN 'waiting'
+                   WHEN $3 AND attempts>=1 THEN 'pending'
+                   WHEN attempts+1>=$4 THEN 'failed' ELSE 'ambiguous' END,
+        attempts=CASE WHEN $2::text IS NOT NULL OR ($3 AND attempts>=1) THEN 0 ELSE attempts+1 END,
+        retry_after=CASE WHEN $2::text IS NOT NULL OR ($3 AND attempts>=1) OR attempts+1>=$4 THEN NULL
+                         ELSE now()+interval '15 minutes' END,updated_at=now()
+        WHERE info_hash=$1 AND state='reconciling' AND provider_id IS NULL RETURNING state''',
+        info_hash,provider_id,absent,MAX_RECONCILES)
 
 
 async def claim_poll(conn,binding=None):
@@ -193,6 +219,7 @@ async def poll_outcome(conn,info_hash,provider_id,outcome,seconds=None,total_byt
         raise ValueError('invalid size')
     name=_label(name,500)
     return await conn.fetchval('''UPDATE debrid_jobs SET state=$3,total_bytes=COALESCE($5,total_bytes),name=COALESCE(name,$6),
+        attempts=CASE WHEN $3='ready' THEN 0 ELSE attempts END,
         retry_after=CASE WHEN $4::integer IS NULL THEN NULL ELSE now()+make_interval(secs=>$4) END,updated_at=now()
         WHERE info_hash=$1 AND provider_id=$2 AND state IN ('checking','selecting') RETURNING state''',
         info_hash,provider_id,outcome,seconds,total_bytes,name)
@@ -222,9 +249,11 @@ async def download_outcome(conn,info_hash,provider_id,content_path=None):
     if content_path is not None:
         if not isinstance(content_path,str) or not content_path.startswith('tgarr/debrid-'+info_hash+'/'):
             raise ValueError('invalid content path')
+    # a download that did not finish is tried again after fifteen minutes, MAX_DOWNLOADS times in all
     return await conn.fetchval('''UPDATE debrid_jobs SET
-        state=CASE WHEN $3::text IS NULL THEN 'ready' ELSE 'completed' END,
-        retry_after=CASE WHEN $3::text IS NULL THEN now()+interval '15 minutes' ELSE NULL END,
+        state=CASE WHEN $3::text IS NOT NULL THEN 'completed' WHEN attempts+1>=$4 THEN 'failed' ELSE 'ready' END,
+        attempts=CASE WHEN $3::text IS NOT NULL THEN 0 ELSE attempts+1 END,
+        retry_after=CASE WHEN $3::text IS NULL AND attempts+1<$4 THEN now()+interval '15 minutes' ELSE NULL END,
         content_path=$3,finished_at=CASE WHEN $3::text IS NULL THEN NULL ELSE now() END,updated_at=now()
         WHERE info_hash=$1 AND provider_id=$2 AND state='downloading'
-          AND ($3::text IS NULL OR completed_bytes=total_bytes) RETURNING state''',info_hash,provider_id,content_path)
+          AND ($3::text IS NULL OR completed_bytes=total_bytes) RETURNING state''',info_hash,provider_id,content_path,MAX_DOWNLOADS)

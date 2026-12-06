@@ -403,7 +403,8 @@ async def _signed_out_block(request: Request):
                  "/api/archive/",                    # the Internet Archive asks nobody for an account
                  "/api/update/",                     # nor does keeping tgarr itself current
                  "/api/packs/",                      # nor fetching what a book or a model needs
-                 "/api/settings/transcode_hw")):     # nor which part of this machine converts films
+                 "/api/settings/transcode_hw",       # nor which part of this machine converts films
+                 "/api/debrid/")):                   # nor the Debrid accounts: they download without Telegram
             return JSONResponse({"status": "error", "message": "sign in to Telegram first"},
                                 status_code=401)
         return None
@@ -533,7 +534,7 @@ import vision  # local module
 DB_DSN = os.environ["DB_DSN"]
 MEILI_URL = os.environ.get("MEILI_URL", "http://meili:7700")
 MEILI_KEY = os.environ.get("MEILI_MASTER_KEY", "")
-TGARR_VERSION = "0.5.20"
+TGARR_VERSION = "0.5.21"
 
 # /app/session/.revoked marker — written by crawler on AuthKeyUnregistered /
 # SessionRevoked / UserDeactivated, deleted by QR re-login success. While

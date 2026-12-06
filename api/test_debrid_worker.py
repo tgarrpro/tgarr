@@ -44,6 +44,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    provider.torrents.return_value=[{'id':str(i),'hash':h if i==0 else 'b'*40} for i in range(100)]
    self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
    self.assertEqual(saved.await_args.args[1:],(h,))
+   self.assertEqual(saved.await_args.kwargs,{'absent':False})      # a full page proves nothing
+   provider.torrents.return_value=[{'id':'OTHER','hash':'b'*40}]
+   self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
+   self.assertEqual(saved.await_args.kwargs,{'absent':True})       # the whole list, and it is not there
+   provider.torrents=AsyncMock(side_effect=RuntimeError('no list'))
+   self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
+   self.assertEqual(saved.await_args.kwargs,{'absent':False})      # a list that cannot be read proves nothing
 
  async def test_poll_selects_then_confirms_provider_before_local_completion(self):
   h='a'*40; provider=type('Provider',(),{})()

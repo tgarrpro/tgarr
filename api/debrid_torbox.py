@@ -35,7 +35,7 @@ class TorBox:
     def _request(self,method,path,params=None,data=None,content_type=None):
         url=BASE+path
         if params: url+='?'+urllib.parse.urlencode(params)
-        headers={'Authorization':'Bearer '+self._token,'Accept':'application/json','User-Agent':'tgarr/0.5.20'}
+        headers={'Authorization':'Bearer '+self._token,'Accept':'application/json','User-Agent':'tgarr/0.5.21'}
         if content_type: headers['Content-Type']=content_type
         req=urllib.request.Request(url,data=data,headers=headers,method=method)
         try:
