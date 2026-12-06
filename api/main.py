@@ -7095,6 +7095,122 @@ async def _debrid_library_worker():
         await asyncio.sleep(30)
 
 
+async def _debrid_find_config(conn):
+    rows = await conn.fetch("SELECT key,value FROM config WHERE key IN ('torznab_feeds','torznab_key')")
+    values = {r["key"]: r["value"] or "" for r in rows}
+    import debrid_find
+    try:
+        feeds = debrid_find.clean_feeds(values.get("torznab_feeds", ""))
+    except ValueError:
+        feeds = []
+    return feeds, values.get("torznab_key", "")
+
+
+@app.get("/downloads/debrid/find", response_class=HTMLResponse)
+async def debrid_find_page(kind: str = "books", q: str = "", note: str = ""):
+    """Books and music from the household's own Jackett or Prowlarr. tgarr has no torrent index."""
+    import debrid_find
+    adult = await _is_nsfw_enabled()
+    kinds = [("books", "Books"), ("music", "Music")] + ([("books-18", "Books (18+)")] if adult else [])
+    if kind not in dict(kinds):
+        kind = "books"
+    async with db_pool.acquire() as conn:
+        feeds, key = await _debrid_find_config(conn)
+    esc = lambda v: html.escape(v, quote=True)
+    results, failed, problem = [], 0, ""
+    q = " ".join(q.split())[:200]
+    if q and feeds:
+        try:
+            results, failed = await asyncio.wait_for(debrid_find.search(feeds, key, kind, q), timeout=60)
+        except (ValueError, asyncio.TimeoutError):
+            problem = _t("The search could not be run.")
+    options = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>{_t(label)}</option>' for k, label in kinds)
+    rows = "".join(
+        f'<div class="dbf-row"><span class="dbf-name">{html.escape(r["title"])}'
+        f'<span class="muted"> &middot; {html.escape(r["indexer"])}</span></span>'
+        f'<span class="dbf-size">{_fmt_size(r["size"]) if r["size"] else ""}'
+        f'{" &middot; " + str(r["seeders"]) + " " + _t("sharing") if r["seeders"] is not None else ""}</span>'
+        f'<form method="post" action="/api/debrid/find/get"><input type="hidden" name="token" value="{esc(r["token"])}">'
+        f'<button class="btn" type="submit">{_t("Get")}</button></form></div>' for r in results)
+    if q and feeds and not results and not problem:
+        rows = f'<div class="empty-state"><div>{_t("nothing here yet")}</div></div>'
+    notes = {"added": _t("Added. A large pack waits under Debrid until its files are chosen."),
+             "gone": _t("That result is no longer listed. Search again."),
+             "failed": _t("That result could not be taken."),
+             "noprovider": _t("No Debrid account is turned on."),
+             "saved": _t("Saved"), "invalid": _t("The feed addresses are not valid.")}
+    banner = f'<p class="pill accent">{notes[note]}</p>' if note in notes else ""
+    if problem:
+        banner += f'<p class="pill bad">{problem}</p>'
+    if failed:
+        banner += f'<p class="muted">{failed} {_t("feeds did not answer")}</p>'
+    setup = (f'<details{"" if feeds else " open"}><summary>{_t("Your own Jackett or Prowlarr")}</summary>'
+             f'<p class="muted">{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>'
+             f'<form method="post" action="/api/debrid/find/settings" style="display:grid;gap:8px;max-width:720px">'
+             f'<label>{_t("Torznab feed addresses, one per line")}'
+             f'<textarea name="feeds" rows="3" style="width:100%" placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">'
+             f'{html.escape(chr(10).join(feeds))}</textarea></label>'
+             f'<label>{_t("API key")} <input type="password" name="key" autocomplete="off" '
+             f'placeholder="{esc(_t("Token saved") if key else "")}"></label>'
+             f'<div><button class="btn" type="submit">{_t("Save")}</button></div></form></details>')
+    form = ("" if not feeds else
+            f'<form method="get" action="/downloads/debrid/find" class="dbf-bar"><select name="kind">{options}</select>'
+            f'<input type="search" name="q" value="{esc(q)}" minlength="2" maxlength="200" required style="flex:1;min-width:200px">'
+            f'<button class="btn primary" type="submit">{_t("Search")}</button></form>')
+    body = ('<style>.dbf-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding:7px 4px;'
+            'border-bottom:1px solid var(--line,#8883);align-items:center}.dbf-name{overflow-wrap:anywhere}'
+            '.dbf-size{white-space:nowrap;opacity:.7}.dbf-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0}</style>'
+            f'<h2 class="section">{_t("Find books and music")}</h2>{banner}{form}{rows}{setup}')
+    return HTMLResponse(_layout("Debrid", "/downloads", body), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/debrid/find/settings")
+async def debrid_find_settings(request: Request):
+    import debrid_find
+    form = await request.form()
+    feeds, key = form.get("feeds"), form.get("key")
+    try:
+        if not isinstance(feeds, str) or len(feeds) > 12000 or not isinstance(key, str) or len(key) > 200:
+            raise ValueError("invalid settings")
+        cleaned = "\n".join(debrid_find.clean_feeds(feeds))
+    except ValueError:
+        return RedirectResponse("/downloads/debrid/find?note=invalid", status_code=303)
+    async with db_pool.acquire() as conn, conn.transaction():
+        await conn.execute("INSERT INTO config(key,value) VALUES('torznab_feeds',$1) "
+                           "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", cleaned)
+        if key.strip():                          # an empty box keeps the key that is saved
+            await conn.execute("INSERT INTO config(key,value) VALUES('torznab_key',$1) "
+                               "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", key.strip())
+    return RedirectResponse("/downloads/debrid/find?note=saved", status_code=303)
+
+
+@app.post("/api/debrid/find/get")
+async def debrid_find_get(request: Request):
+    """Take one result of a recent search: an ordinary Debrid job in the shelf category of its kind."""
+    import debrid_find, debrid_identity
+    form = await request.form()
+    result = debrid_find.found(form.get("token"))
+    if not result:
+        return RedirectResponse("/downloads/debrid/find?note=gone", status_code=303)
+    back = "/downloads/debrid/find?" + urllib.parse.urlencode({"kind": result["kind"]})
+    if result["kind"] == "books-18" and not await _is_nsfw_enabled():
+        return RedirectResponse(back + "&note=failed", status_code=303)
+    bindings = [account["binding"] for account in debrid_config.active(await _debrid_settings())]
+    if not bindings:
+        return RedirectResponse(back + "&note=noprovider", status_code=303)
+    try:
+        what = await asyncio.wait_for(debrid_find.source(result), timeout=60)
+        h = (debrid_identity.magnet_hash(what["magnet"]) if "magnet" in what
+             else debrid_identity.torrent_hash(what["torrent"]))
+        async with db_pool.acquire() as conn, conn.transaction():
+            await debrid_jobs.enqueue(conn, category=debrid_find.KINDS[result["kind"]][0], name=result["title"],
+                                      binding=bindings[int(h[:16], 16) % len(bindings)], allowed_bindings=bindings, **what)
+    except Exception as e:
+        log.info("[debrid] a found result was not taken: %s", type(e).__name__)
+        return RedirectResponse(back + "&note=failed", status_code=303)
+    return RedirectResponse(back + "&note=added", status_code=303)
+
+
 @app.get("/downloads/debrid/{info_hash}/files", response_class=HTMLResponse)
 async def debrid_files_page(info_hash: str):
     import debrid_library
@@ -17441,7 +17557,7 @@ function dlAct(id, action){
                 + _dl_html(_t("Not signed in: files already saved from public channels can be opened and downloaded. {a}Sign in to Telegram{b} to fetch more or to remove any.", a="\x01", b="\x02"),
                            '<a href="/login">', '</a>') + '</div>'))
     if tab == "debrid":
-        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{len(debrid_rows)}</span></h2>{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{refresh_js}'
+        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{len(debrid_rows)}</span> <a class="pill accent" href="/downloads/debrid/find">{_t("Find books and music")} &rarr;</a></h2>{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{refresh_js}'
     elif tab == "archive":
         body = f'{dl_css}{tabs}{ar_html}{refresh_js}'
     elif tab == "players":

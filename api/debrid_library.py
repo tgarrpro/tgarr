@@ -15,7 +15,7 @@ import re
 import localfiles
 
 # download-client category -> the made-up source its files are shelved under
-CATEGORIES={'books':'debrid','books-18':'debrid18'}
+CATEGORIES={'books':'debrid','books-18':'debrid18','music':'debrid'}
 ADULT_ROOT='debrid18'
 # above this, a pack of several files waits for a choice instead of being fetched whole
 ASK_BYTES=1024**3
