@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Downloaded files get the runner's own group in tests
+        run: echo "TGARR_ARR_GID=$(id -g)" >> "$GITHUB_ENV"
       - name: Syntax-check every Python file
         run: python -W error::SyntaxWarning -m compileall -q api crawler registry tools || python -m compileall -q api crawler registry tools
       - name: The installers parse
@@ -58,6 +60,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Downloaded files get the runner's own group in tests
+        run: echo "TGARR_ARR_GID=$(id -g)" >> "$GITHUB_ENV"
       - name: Install API test dependencies
         run: pip install -q fastapi==0.115.0 asyncpg==0.30.0 python-multipart==0.0.12 'uvicorn[standard]==0.32.0' kurigram==2.2.27 'qrcode[pil]==7.4.2'
       - name: Verify bot pages and downstream protocol
