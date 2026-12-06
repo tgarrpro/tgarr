@@ -43,7 +43,7 @@ async def probe():
     videos=await main.page_videos(q='Bot.Show',min_mb=0,limit=120,offset=0,aud=None,local=0,fav=0,sort='new',src=None)
     channels=await main.page_channels(q='samplebot',show='all',sort='films',order='',offset=0,limit=50,
                                       min_members=None,eligible=0,audience='')
-    assert b'@samplebot' in channels.body and b'Films' in channels.body and b'Files' in channels.body
+    assert b'@samplebot' in channels.body and b'Links' in channels.body and b'Fetched' in channels.body
     assert b'/bot-media/watch/' in videos.body
     assert ('/watch/'+str(message)).encode() in videos.body
     releases=await main.page_releases(q='Bot.Show',cat='tv',view='grid',limit=120,offset=0,min_mb=0,aud=None,work=None,sort='new')
