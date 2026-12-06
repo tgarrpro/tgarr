@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import debrid_jobs
+import debrid_library
 import debrid_config
 import debrid_manifest
 import debrid_storage
@@ -122,6 +123,11 @@ async def poll_once(pool,provider,binding=None):
             if not files or not any(f['selected'] for f in files): return await finish('waiting',300)
             total=sum(f['size'] for f in files if f['selected'])
             if total>=2**63: return await finish('failed')
+            if debrid_library.root_of(job.get('category')):
+                # for tgarr's own shelves: only what a shelf can show, and a large pack waits to be chosen from
+                async with pool.acquire() as conn:
+                    total=await debrid_library.record(conn,info_hash,provider_id,[f for f in files if f['selected']])
+                if total is None: return 'stale'
             return await finish('ready',total=total)
         delay=getattr(provider,'poll_delay',60)
         if type(delay) is not int or not 60<=delay<=86400: delay=60
@@ -185,6 +191,11 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
         files=[f for f in manifest['files'] if f['selected']]
         links=manifest['links']
         if manifest['status']!='downloaded' or not files or len(files)!=len(links): return await finish(why='the provider no longer lists it as ready')
+        keep=debrid_library.chosen_of(job)
+        if keep is not None:
+            pairs=[(f,l) for f,l in zip(files,links) if f['path'] in keep]
+            if len(pairs)!=len(keep): return await finish(why='the chosen files are no longer all there')
+            files=[p[0] for p in pairs]; links=[p[1] for p in pairs]
         if sum(f['size'] for f in files)!=job['total_bytes']: return await finish(why='the provider reports another size')
         completed=0
         for file,link in zip(files,links):

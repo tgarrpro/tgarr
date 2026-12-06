@@ -28,5 +28,12 @@ _ZH={
  'Could not save. Check the account fields.':('保存失败，请检查账户信息。','儲存失敗，請檢查帳戶資訊。'),
  'Download releases from your indexer through your Real-Debrid account.':
   ('通过你的 Real-Debrid 账户下载索引器中的资源。','透過你的 Real-Debrid 帳戶下載索引器中的資源。'),
+ 'Debrid':('Debrid','Debrid'),
+ 'choose files':('选择文件','選擇檔案'),
+ 'select all':('全选','全選'),
+ 'select none':('全不选','全不選'),
+ 'filter':('筛选','篩選'),
+ 'fetch the chosen files':('下载选中的文件','下載選取的檔案'),
+ 'the choice is made':('已选好文件','已選好檔案'),
 }
 T={english:(zh[0],zh[1],*(english for _ in range(9))) for english,zh in _ZH.items()}

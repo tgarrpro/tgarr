@@ -22,6 +22,12 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS account_fingerprint TEXT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 -- the provider holds the job in its own queue (all of the account's download slots are in use)
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_queued BOOLEAN NOT NULL DEFAULT false;
+-- for tgarr's own shelves (debrid_library.py): the pack's files, those to fetch, whether a
+-- person must still choose, and whether what arrived has been put on the shelf
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS files JSONB;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS chosen JSONB;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS awaiting_choice BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS in_library BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -83,6 +89,7 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
                        'waiting' if existing['provider_id'] else 'pending')
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
                     provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,provider_queued=false,
+                    files=NULL,chosen=NULL,awaiting_choice=false,in_library=false,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
                     updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
                 await conn.execute('DELETE FROM debrid_job_attempts WHERE info_hash=$1',info_hash)
@@ -214,7 +221,7 @@ async def claim_poll(conn,binding=None):
     return await conn.fetchrow('''UPDATE debrid_jobs SET state='checking',updated_at=now()
         WHERE info_hash=(SELECT info_hash FROM debrid_jobs WHERE state='waiting' AND provider_id IS NOT NULL
           AND (retry_after IS NULL OR retry_after<=now()) AND ($2::text IS NULL OR provider=$1 AND account_fingerprint=$2)
-          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id''',provider,fingerprint)
+          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,category''',provider,fingerprint)
 
 
 async def begin_select(conn,info_hash,provider_id):
@@ -241,8 +248,9 @@ async def claim_download(conn,binding=None):
     provider,fingerprint=_binding(binding)
     return await conn.fetchrow('''UPDATE debrid_jobs SET state='downloading',completed_bytes=0,updated_at=now()
         WHERE info_hash=(SELECT info_hash FROM debrid_jobs WHERE state='ready' AND provider_id IS NOT NULL
+          AND NOT awaiting_choice
           AND (retry_after IS NULL OR retry_after<=now()) AND ($2::text IS NULL OR provider=$1 AND account_fingerprint=$2)
-          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,total_bytes''',provider,fingerprint)
+          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,total_bytes,chosen''',provider,fingerprint)
 
 
 async def download_progress(conn,info_hash,provider_id,completed):

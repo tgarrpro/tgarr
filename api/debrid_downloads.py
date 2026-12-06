@@ -14,7 +14,7 @@ async def load(conn):
     if not active:return False,[]
     bindings=[x['binding'] for x in debrid_config.known(cfg)]
     rows=await conn.fetch('''SELECT info_hash,name,category,state,total_bytes,completed_bytes,content_path,
-        created_at,finished_at,provider,account_fingerprint,provider_queued FROM debrid_jobs WHERE state<>'deleted'
+        created_at,finished_at,provider,account_fingerprint,provider_queued,awaiting_choice FROM debrid_jobs WHERE state<>'deleted'
         AND EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) p(provider,fingerprint)
           WHERE p.provider=debrid_jobs.provider AND p.fingerprint=debrid_jobs.account_fingerprint)
         ORDER BY created_at DESC LIMIT 100''',[x[0] for x in bindings],[x[1] for x in bindings])
@@ -24,6 +24,8 @@ async def load(conn):
         item=dict(row)
         # held in the provider's own queue: that is waiting, not an error
         if item['state'] in ('ambiguous','reconciling') and item.get('provider_queued'): item['state']='waiting'
+        # a pack for tgarr's own shelves that waits for someone to choose its files
+        if item['state']=='ready' and item.get('awaiting_choice'): item['state']='paused'; item['choose']=True
         if (item['provider'],item['account_fingerprint']) not in enabled and item['state'] not in ('completed','failed','ambiguous'):
             item['state']='paused'
         try:
@@ -32,7 +34,7 @@ async def load(conn):
             continue
         state=item['state']
         if view['state']=='error':state='failed'
-        result.append({'name':view['name'],'provider':item['provider'],'category':item['category'],
+        result.append({'name':view['name'],'provider':item['provider'],'category':item['category'],'hash':item['info_hash'],'choose':bool(item.get('choose')),
                        'state':state,'total':view['total_size'],'done':view['completed'],'progress':view['progress']})
     return True,result
 
@@ -42,6 +44,11 @@ def render(rows,translate,fmt_size):
     items=[]
     for r in rows:
         state=r['state']; label=translate(LABEL.get(state,'failed'))
+        choose=''
+        if r.get('choose'):
+            label=translate('choose files')
+            choose=(' <a class="pill accent" href="/downloads/debrid/'+html.escape(r['hash'])+'/files">'
+                    +html.escape(translate('choose files'))+' &rarr;</a>')
         cls={'completed':'ok','failed':'bad','ambiguous':'bad','downloading':'accent','paused':'muted'}.get(state,'warn')
         name=html.escape(r['name']);provider=html.escape(r['provider'])
         category=html.escape(r['category'] or '')
@@ -54,7 +61,7 @@ def render(rows,translate,fmt_size):
                       f'<div class="dl-progress-meta">{pct:.1f}% &middot; {fmt_size(r["done"])} / {fmt_size(r["total"])}</div></div>')
         items.append(f'<div class="dl-item debrid-item"><div class="icon" aria-hidden="true">&#8595;</div>'
                      f'<div class="info"><div class="name">{name}</div>'
-                     f'<div class="meta"><span class="pill {cls}">{html.escape(label)}</span>{meta}</div>{progress}</div></div>')
+                     f'<div class="meta"><span class="pill {cls}">{html.escape(label)}</span>{meta}{choose}</div>{progress}</div></div>')
     style=('''<style>
 .debrid-item .info{min-width:0}
 .debrid-item .name{overflow-wrap:anywhere}

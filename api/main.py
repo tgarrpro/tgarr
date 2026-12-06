@@ -762,6 +762,7 @@ async def _startup():
     asyncio.create_task(_update_check_worker())
     asyncio.create_task(_packs_heal())
     _DEBRID_TASK = asyncio.create_task(debrid_runner.run(db_pool, '/downloads'))
+    asyncio.create_task(_debrid_library_worker())
 
 
 async def _migrate_schema():
@@ -7031,6 +7032,132 @@ async def api_export_delete(job_id: int):
                WHERE id = ANY($1::bigint[]) AND local_path = '__user_queued__'""", j["msg_ids"])
         await conn.execute("DELETE FROM exports WHERE id = $1", job_id)
     return {"status": "ok"}
+
+
+# ════════════════════════════════════════════════════════════════════
+# Books through Debrid, for tgarr's own reader (debrid_library.py). A download-client
+# category of tgarr's own ("books", "books-18") is nobody else's: what finishes in it goes on
+# the shelves here like a file from Usenet or the Internet Archive. tgarr finds nothing by
+# itself and takes no link by hand - the job comes from the program pointed at the client.
+# ════════════════════════════════════════════════════════════════════
+def _debrid_shelf_files(info_hash: str, keep) -> list:
+    """(path below /downloads, size, time) of what a finished job left on the disk."""
+    base = os.path.join("/downloads", "tgarr", "debrid-" + info_hash)
+    out = []
+    for folder, _dirs, names in os.walk(base):
+        for name in names:
+            full = os.path.join(folder, name)
+            inner = os.path.relpath(full, base).replace(os.sep, "/")
+            if os.path.islink(full) or not os.path.isfile(full) or (keep is not None and inner not in keep):
+                continue
+            if not localfiles.classify(name):
+                continue
+            st = os.stat(full)
+            out.append((os.path.relpath(full, "/downloads").replace(os.sep, "/"), st.st_size, int(st.st_mtime)))
+    return sorted(out)
+
+
+async def _debrid_shelve_once() -> int:
+    import debrid_library
+    n = 0
+    async with db_pool.acquire() as conn:
+        jobs = await debrid_library.unshelved(conn)
+    for job in jobs:
+        root = debrid_library.root_of(job["category"])
+        files = await asyncio.to_thread(_debrid_shelf_files, job["info_hash"], debrid_library.chosen_of(job))
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                have = {r[0] for r in await conn.fetch(
+                    "SELECT local_path FROM messages WHERE local_path = ANY($1::text[])", [f[0] for f in files])}
+                new = [f for f in files if f[0] not in have]
+                if new:
+                    await _local_add(conn, root, new)
+                    await conn.execute("UPDATE messages SET caption = $2 WHERE local_path = ANY($1::text[]) AND caption IS NULL",
+                                       [f[0] for f in new], (job["name"] or "")[:500] or None)
+                    if root == debrid_library.ADULT_ROOT:
+                        await conn.execute("UPDATE channels SET audience = 'nsfw', audience_manual = TRUE WHERE tg_chat_id = $1",
+                                           localfiles.chat_id(root))
+                await debrid_library.shelved(conn, job["info_hash"])
+        n += len(new)
+        log.info("[debrid] %s: %d file(s) put on the shelf", job["info_hash"][:8], len(new))
+    return n
+
+
+async def _debrid_library_worker():
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await _debrid_shelve_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("[debrid] shelving: %s", type(e).__name__)
+        await asyncio.sleep(30)
+
+
+@app.get("/downloads/debrid/{info_hash}/files", response_class=HTMLResponse)
+async def debrid_files_page(info_hash: str):
+    import debrid_library
+    async with db_pool.acquire() as conn:
+        pack = await debrid_library.listing(conn, info_hash.lower())
+    if not pack:
+        return HTMLResponse(_layout("Debrid", "/downloads", f'<div class="empty-state"><div>{_t("nothing here yet")}</div></div>'),
+                            status_code=404)
+    rows = []
+    for i, f in enumerate(pack["files"]):
+        tick = " checked" if f["chosen"] else ""
+        off = "" if pack["awaiting"] else " disabled"
+        rows.append(f'<label class="dbf-row"><input type="checkbox" name="f" value="{i}" data-size="{f["size"]}"{tick}{off}>'
+                    f'<span class="dbf-name">{html.escape(f["path"])}</span><span class="dbf-size">{_fmt_size(f["size"])}</span></label>')
+    total = sum(f["size"] for f in pack["files"])
+    head = (f'<p class="muted">{_t("choose files")} &middot; {len(pack["files"])} {_t("files")} &middot; {_fmt_size(total)}</p>')
+    if pack["awaiting"]:
+        controls = (f'<div class="dbf-bar"><button type="button" class="btn" onclick="dbfAll(true)">{_t("select all")}</button>'
+                    f'<button type="button" class="btn" onclick="dbfAll(false)">{_t("select none")}</button>'
+                    f'<input type="search" id="dbf-q" placeholder="{_t("filter")}" oninput="dbfFilter()">'
+                    f'<span id="dbf-sum" class="muted"></span>'
+                    f'<button type="submit" class="btn primary">{_t("fetch the chosen files")}</button></div>')
+    else:
+        controls = f'<p class="muted">{_t("the choice is made")}</p>'
+    body = (f'<style>.dbf-row{{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:10px;padding:7px 4px;'
+            f'border-bottom:1px solid var(--line,#8883);align-items:center}}.dbf-name{{overflow-wrap:anywhere}}'
+            f'.dbf-size{{white-space:nowrap;opacity:.7}}.dbf-bar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;'
+            f'position:sticky;top:0;background:var(--bg,#fff);padding:8px 0;z-index:2}}</style>'
+            f'<h2 class="section">{html.escape(pack["name"])}</h2>{head}'
+            f'<form method="post" action="/api/debrid/files/{html.escape(info_hash.lower())}">{controls}'
+            f'<div id="dbf-list">{"".join(rows)}</div></form>'
+            '<script>function dbfBoxes(){return Array.prototype.slice.call(document.querySelectorAll("#dbf-list input"))}'
+            'function dbfSum(){var n=0,b=0;dbfBoxes().forEach(function(x){if(x.checked){n++;b+=+x.dataset.size}});'
+            'var u=["B","KB","MB","GB","TB"],i=0;while(b>=1024&&i<4){b/=1024;i++}'
+            'var e=document.getElementById("dbf-sum");if(e)e.textContent=n+" \u00b7 "+b.toFixed(i?1:0)+" "+u[i]}'
+            'function dbfAll(v){dbfBoxes().forEach(function(x){if(x.parentNode.style.display!=="none")x.checked=v});dbfSum()}'
+            'function dbfFilter(){var q=document.getElementById("dbf-q").value.toLowerCase();dbfBoxes().forEach(function(x){'
+            'x.parentNode.style.display=x.parentNode.textContent.toLowerCase().indexOf(q)<0?"none":""})}'
+            'document.addEventListener("change",dbfSum);dbfSum()</script>')
+    return HTMLResponse(_layout("Debrid", "/downloads", body))
+
+
+@app.post("/api/debrid/files/{info_hash}")
+async def debrid_files_choose(info_hash: str, request: Request):
+    import debrid_library
+    form = await request.form()
+    try:
+        picks = sorted({int(v) for v in form.getlist("f")})
+    except (TypeError, ValueError):
+        return JSONResponse({"status": "error", "message": "invalid choice"}, status_code=400)
+    async with db_pool.acquire() as conn:
+        pack = await debrid_library.listing(conn, info_hash.lower())
+        if not pack or not pack["awaiting"]:
+            return JSONResponse({"status": "not_found"}, status_code=404)
+        if not picks or picks[0] < 0 or picks[-1] >= len(pack["files"]):
+            return RedirectResponse(f"/downloads/debrid/{info_hash.lower()}/files", status_code=303)
+        try:
+            ok = await debrid_library.choose(conn, info_hash.lower(), [pack["files"][i]["path"] for i in picks])
+        except ValueError:
+            ok = False
+    if not ok:
+        return JSONResponse({"status": "not_found"}, status_code=404)
+    return RedirectResponse("/downloads?tab=debrid", status_code=303)
 
 
 @app.get("/exports", response_class=HTMLResponse)
