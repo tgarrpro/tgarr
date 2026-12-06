@@ -42,6 +42,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   self.assertIn(b'Content-Type: application/x-bittorrent',requests[0].data)
   self.assertIn(value,requests[0].data)
   with self.assertRaises(ProviderError): tb.TorBox._added({'torrent_id':7,'hash':'b'*40},h)
+  # every download slot in use: TorBox queues the torrent and names no torrent yet
+  with self.assertRaises(ProviderError) as queued: tb.TorBox._added({'hash':h,'queued_id':31,'auth_id':'x'},h)
+  self.assertEqual((queued.exception.status,queued.exception.code),(None,'QUEUED'))
+
+ async def test_queue_list_and_stated_limits(self):
+  h='a'*40; requests=[]
+  replies=[{'success':True,'data':[{'id':31,'hash':h.upper(),'name':'x','type':'torrent'},{'id':32,'hash':'not a hash'}]},
+           {'success':True,'data':None},{'success':False,'error':'COOLDOWN_LIMIT','data':None},{'success':False,'error':'DATABASE_ERROR','data':None}]
+  def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
+  client=tb.TorBox('token-secret',opener)
+  self.assertEqual(await client.queued(),[h])
+  self.assertTrue(requests[0].full_url.startswith('https://api.torbox.app/v1/api/queued/getqueued?type=torrent'))
+  self.assertEqual(await client.queued(),[])
+  with self.assertRaises(ProviderError) as limit: await client.queued()
+  self.assertEqual(limit.exception.status,429)           # a stated limit is waited out, not guessed at
+  with self.assertRaises(ProviderError) as unknown: await client.queued()
+  self.assertIsNone(unknown.exception.status)
 
  async def test_incomplete_or_untrusted_metadata_is_rejected(self):
   h='a'*40

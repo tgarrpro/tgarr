@@ -20,6 +20,8 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS deleted_previous_state TEXT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'real-debrid';
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS account_fingerprint TEXT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+-- the provider holds the job in its own queue (all of the account's download slots are in use)
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_queued BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -80,7 +82,7 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
                        'ambiguous' if existing['deleted_previous_state']=='ambiguous' else
                        'waiting' if existing['provider_id'] else 'pending')
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
-                    provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,
+                    provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,provider_queued=false,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
                     updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
                 await conn.execute('DELETE FROM debrid_job_attempts WHERE info_hash=$1',info_hash)
@@ -110,19 +112,23 @@ async def claim(conn,binding=None):
 async def provider_added(conn,info_hash,provider_id):
     if not isinstance(info_hash,str) or not re.fullmatch('[0-9a-f]{40}',info_hash): raise ValueError('invalid hash')
     if not isinstance(provider_id,str) or not _ID.fullmatch(provider_id): raise ValueError('invalid provider id')
-    return bool(await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,state='waiting',attempts=0,updated_at=now()
+    return bool(await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,state='waiting',attempts=0,provider_queued=false,updated_at=now()
         WHERE info_hash=$1 AND state='adding' AND provider_id IS NULL RETURNING info_hash''',info_hash,provider_id))
 
 
-async def add_outcome(conn,info_hash,outcome,retry_seconds=None):
+async def add_outcome(conn,info_hash,outcome,retry_seconds=None,queued=False):
     if not isinstance(info_hash,str) or not re.fullmatch('[0-9a-f]{40}',info_hash): raise ValueError('invalid hash')
     if outcome not in ('pending','failed','ambiguous'): raise ValueError('invalid outcome')
+    if type(queued) is not bool or (queued and outcome!='ambiguous'): raise ValueError('invalid outcome')
     if outcome=='pending':
         if type(retry_seconds) is not int or not 60<=retry_seconds<=86400: raise ValueError('invalid retry delay')
     elif retry_seconds is not None: raise ValueError('invalid retry delay')
-    return bool(await conn.fetchval('''UPDATE debrid_jobs SET state=$2,
-        retry_after=CASE WHEN $3::integer IS NULL THEN NULL ELSE now()+make_interval(secs=>$3) END,updated_at=now()
-        WHERE info_hash=$1 AND state='adding' AND provider_id IS NULL RETURNING info_hash''',info_hash,outcome,retry_seconds))
+    # queued: the provider took the job into its own queue and gave it no number yet. It is
+    # looked for again in five minutes, and adopted once the provider starts it.
+    return bool(await conn.fetchval('''UPDATE debrid_jobs SET state=$2,provider_queued=$4,
+        retry_after=CASE WHEN $4 THEN now()+interval '5 minutes'
+                         WHEN $3::integer IS NULL THEN NULL ELSE now()+make_interval(secs=>$3) END,updated_at=now()
+        WHERE info_hash=$1 AND state='adding' AND provider_id IS NULL RETURNING info_hash''',info_hash,outcome,retry_seconds,queued))
 
 
 async def reject_and_reassign(conn,info_hash,binding,available):
@@ -172,29 +178,35 @@ async def claim_ambiguous(conn,binding=None):
           ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash''',provider,fingerprint)
 
 
-async def reconcile_result(conn,info_hash,provider_id=None,absent=False):
-    """What one look at the provider's list showed.
+async def reconcile_result(conn,info_hash,provider_id=None,absent=False,queued=False):
+    """What one look at the provider showed.
 
-    provider_id: exactly one job of this hash is there - it is adopted.
-    absent: the whole list was read and the hash is not in it. Seen twice (so at least
-      fifteen minutes after the uncertain add) the add is known not to have arrived, and
-      the job is submitted again.
-    neither: still unknown (the list could not be read, was too long, or had the hash more
+    provider_id: exactly one job of this hash is in its list - it is adopted.
+    queued: the hash is in the provider's own queue (its download slots are all in use). That
+      is a known place to be: the job waits there as long as the provider keeps it, is not
+      submitted again, and is adopted when the provider starts it.
+    absent: the whole list (and the queue, where there is one) was read and the hash is in
+      neither. Seen twice (so at least fifteen minutes after the uncertain add) the add is
+      known not to have arrived, and the job is submitted again.
+    none of these: still unknown (a list could not be read, was too long, or had the hash more
       than once). After MAX_RECONCILES looks the job is failed instead of waiting for ever.
     """
     if not isinstance(info_hash,str) or not re.fullmatch('[0-9a-f]{40}',info_hash): raise ValueError('invalid hash')
     if provider_id is not None and (not isinstance(provider_id,str) or not _ID.fullmatch(provider_id)):
         raise ValueError('invalid provider id')
-    if type(absent) is not bool or (absent and provider_id is not None): raise ValueError('invalid reconciliation')
-    return await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,
+    if type(absent) is not bool or type(queued) is not bool or (provider_id is not None)+absent+queued>1:
+        raise ValueError('invalid reconciliation')
+    return await conn.fetchval('''UPDATE debrid_jobs SET provider_id=$2,provider_queued=$5,
         state=CASE WHEN $2::text IS NOT NULL THEN 'waiting'
+                   WHEN $5 THEN 'ambiguous'
                    WHEN $3 AND attempts>=1 THEN 'pending'
                    WHEN attempts+1>=$4 THEN 'failed' ELSE 'ambiguous' END,
-        attempts=CASE WHEN $2::text IS NOT NULL OR ($3 AND attempts>=1) THEN 0 ELSE attempts+1 END,
-        retry_after=CASE WHEN $2::text IS NOT NULL OR ($3 AND attempts>=1) OR attempts+1>=$4 THEN NULL
+        attempts=CASE WHEN $2::text IS NOT NULL OR $5 OR ($3 AND attempts>=1) THEN 0 ELSE attempts+1 END,
+        retry_after=CASE WHEN $5 THEN now()+interval '5 minutes'
+                         WHEN $2::text IS NOT NULL OR ($3 AND attempts>=1) OR attempts+1>=$4 THEN NULL
                          ELSE now()+interval '15 minutes' END,updated_at=now()
         WHERE info_hash=$1 AND state='reconciling' AND provider_id IS NULL RETURNING state''',
-        info_hash,provider_id,absent,MAX_RECONCILES)
+        info_hash,provider_id,absent,MAX_RECONCILES,queued)
 
 
 async def claim_poll(conn,binding=None):

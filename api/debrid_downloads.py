@@ -14,7 +14,7 @@ async def load(conn):
     if not active:return False,[]
     bindings=[x['binding'] for x in debrid_config.known(cfg)]
     rows=await conn.fetch('''SELECT info_hash,name,category,state,total_bytes,completed_bytes,content_path,
-        created_at,finished_at,provider,account_fingerprint FROM debrid_jobs WHERE state<>'deleted'
+        created_at,finished_at,provider,account_fingerprint,provider_queued FROM debrid_jobs WHERE state<>'deleted'
         AND EXISTS(SELECT 1 FROM unnest($1::text[],$2::text[]) p(provider,fingerprint)
           WHERE p.provider=debrid_jobs.provider AND p.fingerprint=debrid_jobs.account_fingerprint)
         ORDER BY created_at DESC LIMIT 100''',[x[0] for x in bindings],[x[1] for x in bindings])
@@ -22,6 +22,8 @@ async def load(conn):
     result=[]
     for row in rows:
         item=dict(row)
+        # held in the provider's own queue: that is waiting, not an error
+        if item['state'] in ('ambiguous','reconciling') and item.get('provider_queued'): item['state']='waiting'
         if (item['provider'],item['account_fingerprint']) not in enabled and item['state'] not in ('completed','failed','ambiguous'):
             item['state']='paused'
         try:

@@ -33,7 +33,7 @@ class TorBox:
         self._open=opener or urllib.request.build_opener(_NoRedirect()).open
 
     def _request(self,method,path,params=None,data=None,content_type=None):
-        url=BASE+path
+        url=path if path.startswith('https://api.torbox.app/') else BASE+path
         if params: url+='?'+urllib.parse.urlencode(params)
         headers={'Authorization':'Bearer '+self._token,'Accept':'application/json','User-Agent':'tgarr/0.5.21'}
         if content_type: headers['Content-Type']=content_type
@@ -51,7 +51,9 @@ class TorBox:
         if not isinstance(payload,dict): raise ProviderError(None)
         if payload.get('success') is not True:
             code=payload.get('error')
-            status=429 if code in ('RATE_LIMIT_EXCEEDED','ACTIVE_LIMIT') else 401 if code in ('UNAUTHORIZED','INVALID_TOKEN') else None
+            # a refusal the provider states is not an uncertain add: its limits are waited out
+            status=(429 if code in ('RATE_LIMIT_EXCEEDED','ACTIVE_LIMIT','COOLDOWN_LIMIT','MONTHLY_LIMIT') else
+                    401 if code in ('UNAUTHORIZED','INVALID_TOKEN','NO_AUTH','BAD_TOKEN','AUTH_ERROR') else None)
             raise ProviderError(status,code)
         return payload.get('data')
 
@@ -69,6 +71,9 @@ class TorBox:
     def _added(data,expected_hash):
         if not isinstance(data,dict) or str(data.get('hash','')).lower()!=expected_hash:
             raise ProviderError(None)
+        # With every download slot of the account in use TorBox accepts the torrent into its
+        # queue: the answer names the hash but no torrent yet. It gets a number when it starts.
+        if data.get('torrent_id') is None: raise ProviderError(None,'QUEUED')
         try: return _id(data.get('torrent_id'))
         except ValueError: raise ProviderError(None) from None
 
@@ -95,6 +100,18 @@ class TorBox:
             try: ident=_id(row.get('id'))
             except ValueError: raise ProviderError(None) from None
             result.append({'id':ident,'hash':row.get('hash')})
+        return result
+
+    async def queued(self):
+        """The hashes TorBox holds in its queue, waiting for a free download slot."""
+        data=await asyncio.to_thread(self._request,'GET','https://api.torbox.app/v1/api/queued/getqueued',{'type':'torrent','bypass_cache':'true'})
+        if data is None: return []
+        if not isinstance(data,list) or len(data)>1000: raise ProviderError(None)
+        result=[]
+        for row in data:
+            if not isinstance(row,dict): raise ProviderError(None)
+            h=str(row.get('hash','')).lower()
+            if _HASH.fullmatch(h): result.append(h)
         return result
 
     async def info(self,torrent_id,expected_hash=None):

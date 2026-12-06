@@ -44,13 +44,34 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    provider.torrents.return_value=[{'id':str(i),'hash':h if i==0 else 'b'*40} for i in range(100)]
    self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
    self.assertEqual(saved.await_args.args[1:],(h,))
-   self.assertEqual(saved.await_args.kwargs,{'absent':False})      # a full page proves nothing
+   self.assertEqual(saved.await_args.kwargs,{'absent':False,'queued':False})      # a full page proves nothing
    provider.torrents.return_value=[{'id':'OTHER','hash':'b'*40}]
    self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
-   self.assertEqual(saved.await_args.kwargs,{'absent':True})       # the whole list, and it is not there
+   self.assertEqual(saved.await_args.kwargs,{'absent':True,'queued':False})       # the whole list, and it is not there
    provider.torrents=AsyncMock(side_effect=RuntimeError('no list'))
    self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
-   self.assertEqual(saved.await_args.kwargs,{'absent':False})      # a list that cannot be read proves nothing
+   self.assertEqual(saved.await_args.kwargs,{'absent':False,'queued':False})      # a list that cannot be read proves nothing
+   # a provider with a queue of its own: a job in it has arrived and is never taken for missing
+   provider.torrents=AsyncMock(return_value=[{'id':'OTHER','hash':'b'*40}])
+   provider.queued=AsyncMock(return_value=[h])
+   self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
+   self.assertEqual(saved.await_args.kwargs,{'absent':False,'queued':True})
+   provider.queued=AsyncMock(return_value=['c'*40])
+   self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
+   self.assertEqual(saved.await_args.kwargs,{'absent':True,'queued':False})
+   provider.queued=AsyncMock(side_effect=RuntimeError('no queue list'))     # then nothing is known
+   self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
+   self.assertEqual(saved.await_args.kwargs,{'absent':False,'queued':False})
+
+ async def test_an_add_the_provider_queued_is_kept_as_queued(self):
+  h='a'*40; provider=type('Provider',(),{})()
+  provider.add_magnet=AsyncMock(side_effect=worker.ProviderError(None,'QUEUED'))
+  with patch.object(worker.debrid_jobs,'claim',AsyncMock(return_value={'info_hash':h,'magnet':'magnet:?xt=urn:btih:'+h,'torrent':None})),        patch.object(worker.debrid_jobs,'add_outcome',AsyncMock(return_value=True)) as outcome:
+   self.assertEqual(await worker.submit_once(Pool(),provider),'ambiguous')
+   self.assertEqual(outcome.await_args.kwargs,{'queued':True})
+   provider.add_magnet=AsyncMock(side_effect=worker.ProviderError(None))
+   self.assertEqual(await worker.submit_once(Pool(),provider),'ambiguous')
+   self.assertEqual(outcome.await_args.kwargs,{'queued':False})
 
  async def test_poll_selects_then_confirms_provider_before_local_completion(self):
   h='a'*40; provider=type('Provider',(),{})()

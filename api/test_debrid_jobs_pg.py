@@ -131,6 +131,26 @@ async def main():
   assert await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+h8)==h8
   row=await c.fetchrow('SELECT state,provider_id FROM debrid_jobs WHERE info_hash=$1',h8)
   assert (row['state'],row['provider_id'])==('pending',None)
+  # held in the provider's own queue: it waits there as long as it takes, is never sent again,
+  # and is adopted when the provider starts it
+  hq='6'*40
+  await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+hq)
+  assert (await jobs.claim(c))['info_hash']==hq
+  assert await jobs.add_outcome(c,hq,'ambiguous',queued=True)
+  row=await c.fetchrow('SELECT state,provider_queued,retry_after>now() later FROM debrid_jobs WHERE info_hash=$1',hq)
+  assert (row['state'],row['provider_queued'],row['later'])==('ambiguous',True,True)
+  for n in range(jobs.MAX_RECONCILES+3):
+   assert await look(hq,queued=True)=='ambiguous',n
+  assert await c.fetchval('SELECT attempts FROM debrid_jobs WHERE info_hash=$1',hq)==0
+  assert await jobs.claim(c) is None                     # not submitted again
+  assert await look(hq,provider_id='STARTED')=='waiting'
+  assert not await c.fetchval('SELECT provider_queued FROM debrid_jobs WHERE info_hash=$1',hq)
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE info_hash=$1",hq)
+  for bad in ({'provider_id':'X','absent':True},{'absent':True,'queued':True},{'provider_id':'X','queued':True}):
+   try:
+    await jobs.reconcile_result(c,h8,**bad)
+    raise AssertionError('one look gives one answer')
+   except ValueError: pass
   try:
    await jobs.reconcile_result(c,h8,'X',absent=True)
    raise AssertionError('a job cannot be both found and absent')

@@ -45,7 +45,8 @@ async def submit_once(pool,provider,binding=None):
             # the add: never submit the same torrent again automatically.
             outcome='ambiguous'; seconds=None
         async with pool.acquire() as conn:
-            await debrid_jobs.add_outcome(conn,info_hash,outcome,seconds)
+            # 'QUEUED': the provider took it into its own queue, with no job number yet
+            await debrid_jobs.add_outcome(conn,info_hash,outcome,seconds,queued=outcome=='ambiguous' and error.code=='QUEUED')
         return outcome
     except Exception:
         async with pool.acquire() as conn:
@@ -58,7 +59,7 @@ async def reconcile_once(pool,provider,binding=None):
     async with pool.acquire() as conn:
         job=await debrid_jobs.claim_ambiguous(conn,binding)
     if not job: return 'idle'
-    info_hash=job['info_hash']; matches=set(); complete=False; absent=False
+    info_hash=job['info_hash']; matches=set(); complete=False; absent=False; queued=False
     try:
         # Offset pages can shift as the user's provider jobs change.  Only a
         # single complete page can establish uniqueness without a snapshot.
@@ -75,12 +76,19 @@ async def reconcile_once(pool,provider,binding=None):
             debrid_manifest.parse_info(info,ident,info_hash)
             async with pool.acquire() as conn:
                 return await debrid_jobs.reconcile_result(conn,info_hash,ident) or 'ambiguous'
-        # The whole list was read and the hash is not in it: the add did not arrive.
-        absent=complete and not matches
+        # A provider that queues what its download slots cannot take says so in a list of its
+        # own. A job in it has arrived; it only has no number until the provider starts it.
+        waiting=getattr(provider,'queued',None)
+        if waiting is not None:
+            held=await waiting()
+            if not isinstance(held,list) or len(held)>1000: raise ValueError('invalid provider queue')
+            queued=info_hash in held
+        # The whole list (and the queue) was read and the hash is in neither: the add did not arrive.
+        absent=complete and not matches and not queued
     except Exception:
-        absent=False
+        absent=False; queued=False
     async with pool.acquire() as conn:
-        state=await debrid_jobs.reconcile_result(conn,info_hash,absent=absent) or 'ambiguous'
+        state=await debrid_jobs.reconcile_result(conn,info_hash,absent=absent,queued=queued and not matches) or 'ambiguous'
     if state=='failed':
         log.warning('[debrid] %s: could not tell whether the provider took the job; given up - add it again to retry',info_hash[:8])
     return state
