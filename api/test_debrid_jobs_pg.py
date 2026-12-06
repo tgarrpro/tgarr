@@ -156,6 +156,39 @@ async def main():
    await jobs.reconcile_result(c,h8,'X',absent=True)
    raise AssertionError('a job cannot be both found and absent')
   except ValueError: pass
+  # a slot held by a torrent nobody shares is given back
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE state NOT IN ('completed','failed','deleted')")
+  acct=('torbox','c'*64); hs,hl,hw='5'*40,'4'*40,'3'*40
+  for x,pid in ((hs,'STALLED'),(hl,'ALIVE')):
+   await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+x,binding=acct)
+   assert (await jobs.claim(c,acct))['info_hash']==x and await jobs.provider_added(c,x,pid)
+  await jobs.note_progress(c,hs,'STALLED',47.0); await jobs.note_progress(c,hl,'ALIVE',10.0)
+  assert await jobs.claim_stalled(c,acct) is None                       # both moved just now
+  await c.execute("UPDATE debrid_jobs SET progress_at=now()-interval '3 hours' WHERE info_hash=ANY($1::text[])",[hs,hl])
+  await jobs.note_progress(c,hl,'ALIVE',10.5)                           # this one got further: its clock starts again
+  await jobs.note_progress(c,hs,'STALLED',47.0)                         # this one did not
+  assert await jobs.claim_stalled(c,acct) is None                       # three hours, but nobody is waiting for the slot
+  await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+hw,binding=acct)
+  assert (await jobs.claim(c,acct))['info_hash']==hw and await jobs.add_outcome(c,hw,'ambiguous',queued=True)
+  assert await jobs.claim_stalled(c,('torbox','d'*64)) is None          # another account's queue is not this one's
+  got=await jobs.claim_stalled(c,acct)
+  assert (got['info_hash'],got['provider_id'],got['hours'])==(hs,'STALLED',3) and int(got['provider_progress'])==47
+  assert await jobs.poll_outcome(c,hs,'STALLED','failed')=='failed'
+  assert await jobs.claim_stalled(c,acct) is None                       # the live one stays
+  await c.execute("UPDATE debrid_jobs SET state='completed' WHERE info_hash=$1",hw)
+  await c.execute("UPDATE debrid_jobs SET progress_at=now()-interval '25 hours' WHERE info_hash=$1",hl)
+  assert (await jobs.claim_stalled(c,acct))['info_hash']==hl            # a whole day without moving: given up anyway
+  await jobs.poll_outcome(c,hl,'ALIVE','failed')
+  # a job removed here while the provider still works on it: taken off there too, once
+  await c.execute("UPDATE debrid_jobs SET state='deleted',deleted_previous_state='waiting' WHERE info_hash=$1",hs)
+  await c.execute("UPDATE debrid_jobs SET state='deleted',deleted_previous_state='completed' WHERE info_hash=$1",hl)
+  gone=await jobs.claim_abandoned(c,acct)
+  assert (gone['info_hash'],gone['provider_id'])==(hs,'STALLED')
+  assert await jobs.claim_abandoned(c,acct) is None                     # not again within the hour; a finished one never
+  await jobs.released(c,hs,'STALLED')
+  assert await c.fetchval('SELECT provider_id FROM debrid_jobs WHERE info_hash=$1',hs) is None
+  assert await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+hs,binding=acct)==hs
+  assert await c.fetchval('SELECT state FROM debrid_jobs WHERE info_hash=$1',hs)=='pending'
   # a download that keeps failing is given up, and says so
   await c.execute("UPDATE debrid_jobs SET state='completed' WHERE state NOT IN ('completed','failed','deleted')")
   h9='9'*40

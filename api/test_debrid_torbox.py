@@ -46,6 +46,20 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   with self.assertRaises(ProviderError) as queued: tb.TorBox._added({'hash':h,'queued_id':31,'auth_id':'x'},h)
   self.assertEqual((queued.exception.status,queued.exception.code),(None,'QUEUED'))
 
+ async def test_remove_and_progress(self):
+  h='a'*40; requests=[]
+  replies=[{'success':True,'data':None},{'success':False,'error':'ITEM_NOT_FOUND','data':None},{'success':False,'error':'DATABASE_ERROR','data':None},
+           {'success':True,'data':{'id':5,'hash':h,'name':'x','download_finished':False,'download_present':False,'progress':0.4786}}]
+  def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
+  client=tb.TorBox('token-secret',opener)
+  await client.remove('5')
+  self.assertTrue(requests[0].full_url.endswith('/torrents/controltorrent'))
+  self.assertEqual(json.loads(requests[0].data),{'torrent_id':5,'operation':'delete'})
+  await client.remove('5')                                # already gone is gone
+  with self.assertRaises(ProviderError): await client.remove('5')
+  info=await client.info('5',h)
+  self.assertEqual(debrid_manifest.parse_info(info,'5',h)['progress'],47.86)
+
  async def test_queue_list_and_stated_limits(self):
   h='a'*40; requests=[]
   replies=[{'success':True,'data':[{'id':31,'hash':h.upper(),'name':'x','type':'torrent'},{'id':32,'hash':'not a hash'}]},

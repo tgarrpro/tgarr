@@ -63,6 +63,26 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    self.assertEqual(await worker.reconcile_once(Pool(),provider),'ambiguous')
    self.assertEqual(saved.await_args.kwargs,{'absent':False,'queued':False})
 
+ async def test_reclaim_takes_a_stalled_job_off_the_provider_and_fails_it(self):
+  h='a'*40; provider=type('Provider',(),{})()
+  self.assertEqual(await worker.reclaim_once(Pool(),provider),'idle')      # a provider that cannot remove: nothing is claimed
+  provider.remove=AsyncMock()
+  job={'info_hash':h,'provider_id':'ID','provider_progress':47.8,'hours':3}
+  with patch.object(worker.debrid_jobs,'claim_abandoned',AsyncMock(return_value=None)), \
+       patch.object(worker.debrid_jobs,'claim_stalled',AsyncMock(return_value=job)), \
+       patch.object(worker.debrid_jobs,'poll_outcome',AsyncMock(return_value='failed')) as outcome:
+   self.assertEqual(await worker.reclaim_once(Pool(),provider),'failed')
+   provider.remove.assert_awaited_once_with('ID')
+   self.assertEqual(outcome.await_args.args[1:],(h,'ID','failed'))
+   provider.remove=AsyncMock(side_effect=RuntimeError('provider away'))    # not removed: not failed, looked at again later
+   self.assertEqual(await worker.reclaim_once(Pool(),provider),'waiting')
+   self.assertEqual(outcome.await_args.args[1:],(h,'ID','waiting',3600))
+  provider.remove=AsyncMock()
+  with patch.object(worker.debrid_jobs,'claim_abandoned',AsyncMock(return_value={'info_hash':h,'provider_id':'ID'})), \
+       patch.object(worker.debrid_jobs,'released',AsyncMock()) as released:
+   self.assertEqual(await worker.reclaim_once(Pool(),provider),'released')
+   released.assert_awaited_once()
+
  async def test_an_add_the_provider_queued_is_kept_as_queued(self):
   h='a'*40; provider=type('Provider',(),{})()
   provider.add_magnet=AsyncMock(side_effect=worker.ProviderError(None,'QUEUED'))

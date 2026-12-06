@@ -84,6 +84,13 @@ class RealDebrid:
         if not isinstance(value,list) or len(value)>limit: raise ProviderError(None)
         return value
 
+    async def remove(self, torrent_id):
+        """Take the torrent off the account, giving its download slot back."""
+        try:
+            await asyncio.to_thread(self._request, 'DELETE', 'torrents/delete/' + _id(torrent_id))
+        except ProviderError as error:
+            if error.status != 404: raise          # already gone is gone
+
     async def select_files(self, torrent_id, files):
         if not isinstance(files, (tuple, list)) or not files or any(type(i) is not int or not 0 < i < 2**31 for i in files):
             raise ValueError('invalid selection')

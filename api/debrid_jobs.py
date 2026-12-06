@@ -22,6 +22,9 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS account_fingerprint TEXT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 -- the provider holds the job in its own queue (all of the account's download slots are in use)
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_queued BOOLEAN NOT NULL DEFAULT false;
+-- how far the provider's own download has got (percent), and when that last went up
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_progress REAL;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS progress_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -37,6 +40,13 @@ _ID=re.compile(r'^[A-Za-z0-9_-]{1,384}$')
 # by Sonarr/Radarr). A download that keeps failing is given up after MAX_DOWNLOADS tries.
 MAX_RECONCILES=8
 MAX_DOWNLOADS=5
+# A provider account has a few download slots. A torrent nobody seeds sits in one for ever and
+# everything queued behind it waits. A job whose provider download has not moved for
+# STALL_BUSY is given up when other jobs of the account are waiting for a slot; one that has
+# not moved for STALL_IDLE is given up in any case. Giving up takes it off the provider (the
+# slot is free again) and fails the job, so that Sonarr/Radarr look for another release.
+STALL_BUSY='2 hours'
+STALL_IDLE='24 hours'
 
 
 async def ensure_schema(conn):
@@ -83,6 +93,7 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
                        'waiting' if existing['provider_id'] else 'pending')
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
                     provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,provider_queued=false,
+                    provider_progress=NULL,progress_at=NULL,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
                     updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
                 await conn.execute('DELETE FROM debrid_job_attempts WHERE info_hash=$1',info_hash)
@@ -215,6 +226,47 @@ async def claim_poll(conn,binding=None):
         WHERE info_hash=(SELECT info_hash FROM debrid_jobs WHERE state='waiting' AND provider_id IS NOT NULL
           AND (retry_after IS NULL OR retry_after<=now()) AND ($2::text IS NULL OR provider=$1 AND account_fingerprint=$2)
           ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id''',provider,fingerprint)
+
+
+async def note_progress(conn,info_hash,provider_id,progress):
+    """Remember how far the provider has got; the clock starts again each time it gets further."""
+    if type(progress) is not float or not 0<=progress<=100: raise ValueError('invalid progress')
+    await conn.execute('''UPDATE debrid_jobs SET
+        progress_at=CASE WHEN provider_progress IS NULL OR $3>provider_progress OR progress_at IS NULL THEN now() ELSE progress_at END,
+        provider_progress=GREATEST(COALESCE(provider_progress,0),$3)
+        WHERE info_hash=$1 AND provider_id=$2''',info_hash,provider_id,progress)
+
+
+async def claim_stalled(conn,binding=None):
+    """One job whose provider download has stopped moving and whose slot should be given back."""
+    provider,fingerprint=_binding(binding)
+    return await conn.fetchrow(f'''UPDATE debrid_jobs SET state='checking',updated_at=now()
+        WHERE info_hash=(SELECT j.info_hash FROM debrid_jobs j WHERE j.state='waiting' AND j.provider_id IS NOT NULL
+          AND j.progress_at IS NOT NULL AND ($2::text IS NULL OR j.provider=$1 AND j.account_fingerprint=$2)
+          AND (j.progress_at<now()-interval '{STALL_IDLE}'
+               OR (j.progress_at<now()-interval '{STALL_BUSY}' AND EXISTS(SELECT 1 FROM debrid_jobs w
+                     WHERE w.provider_queued AND w.state IN ('ambiguous','reconciling')
+                       AND w.provider IS NOT DISTINCT FROM j.provider
+                       AND w.account_fingerprint IS NOT DISTINCT FROM j.account_fingerprint)))
+          ORDER BY j.progress_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING info_hash,provider_id,provider_progress,
+                  (extract(epoch FROM now()-progress_at)/3600)::int AS hours''',provider,fingerprint)
+
+
+async def claim_abandoned(conn,binding=None):
+    """One removed job the provider is still working on: its slot is given back too."""
+    provider,fingerprint=_binding(binding)
+    return await conn.fetchrow('''UPDATE debrid_jobs SET retry_after=now()+interval '1 hour'
+        WHERE info_hash=(SELECT info_hash FROM debrid_jobs WHERE state='deleted' AND provider_id IS NOT NULL
+          AND deleted_previous_state IN ('waiting','checking','selecting','paused')
+          AND (retry_after IS NULL OR retry_after<=now()) AND ($2::text IS NULL OR provider=$1 AND account_fingerprint=$2)
+          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id''',provider,fingerprint)
+
+
+async def released(conn,info_hash,provider_id):
+    """The provider no longer has the removed job; adding it again starts from nothing."""
+    await conn.execute('''UPDATE debrid_jobs SET provider_id=NULL,deleted_previous_state='pending',retry_after=NULL
+        WHERE info_hash=$1 AND provider_id=$2 AND state='deleted' ''',info_hash,provider_id)
 
 
 async def begin_select(conn,info_hash,provider_id):

@@ -50,7 +50,7 @@ async def run(pool,root):
                             results=[]
                             for account in accounts:
                                 provider=providers[account['provider']](account['token']); binding=account['binding']
-                                for operation in (debrid_worker.submit_once,debrid_worker.reconcile_once,debrid_worker.poll_once):
+                                for operation in (debrid_worker.submit_once,debrid_worker.reconcile_once,debrid_worker.poll_once,debrid_worker.reclaim_once):
                                     if stop.is_set(): raise RuntimeError('worker lease lost')
                                     async with pool.acquire() as conn:
                                         current=debrid_config.active(await debrid_config.load_all(conn))

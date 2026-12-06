@@ -134,8 +134,18 @@ class TorBox:
                 path=debrid_manifest.safe_path('/'+name.lstrip('/'))
                 files.append({'id':len(files)+1,'path':'/'+path,'bytes':size,'selected':1})
                 links.append('https://api.torbox.app/_tgarr/'+ident+'/'+raw_id+'/'+str(size))
+        progress=row.get('progress')                     # 0..1 of TorBox's own download
+        progress=round(progress*100,3) if type(progress) in (int,float) and 0<=progress<=1 else None
         return {'id':ident,'hash':expected_hash,'status':'downloaded' if finished else 'downloading',
-                'filename':row.get('name'),'files':files,'links':links}
+                'filename':row.get('name'),'files':files,'links':links,'progress':progress}
+
+    async def remove(self,torrent_id):
+        """Take the torrent off the account, giving its download slot back."""
+        body=json.dumps({'torrent_id':int(_id(torrent_id)),'operation':'delete'}).encode()
+        try:
+            await asyncio.to_thread(self._request,'POST','controltorrent',None,body,'application/json')
+        except ProviderError as error:
+            if error.status!=404 and error.code!='ITEM_NOT_FOUND': raise      # already gone is gone
 
     async def unrestrict(self,link):
         parsed=urllib.parse.urlsplit(debrid_manifest.safe_link(link))
