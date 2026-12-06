@@ -55,6 +55,7 @@ T = {
     "That did not work.": ("没有成功。", "沒有成功。", "No ha funcionado.", "Cela n'a pas fonctionné.", "Das hat nicht geklappt.", "Não deu certo.", "Не получилось.", "うまくいきませんでした。", "되지 않았습니다.", "זה לא הצליח.", "لم ينجح ذلك."),
     # words that more than one page uses
     "Films": ("电影", "電影", "Películas", "Films", "Filme", "Filmes", "Фильмы", "映画", "영화", "סרטים", "الأفلام"),
+    "Links": ("链接", "連結", "Enlaces", "Liens", "Links", "Links", "Ссылки", "リンク", "링크", "קישורים", "الروابط"),
     "Files": ("文件", "檔案", "Archivos", "Fichiers", "Dateien", "Arquivos", "Файлы", "ファイル", "파일", "קבצים", "الملفات"),
     "joined": ("已加入", "已加入", "unido", "membre", "beigetreten", "participando", "вы участник", "参加中", "참여 중", "חבר בערוץ", "منضم"),
     "followed": ("已关注", "已追蹤", "seguido", "suivi", "gefolgt", "seguido", "отслеживается", "フォロー中", "팔로우 중", "במעקב", "متابَعة"),

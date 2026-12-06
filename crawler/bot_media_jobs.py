@@ -341,8 +341,11 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                 local_path=CASE WHEN r.file_unique_id IS DISTINCT FROM $6 THEN NULL ELSE r.local_path END,
                 release_guid=CASE WHEN r.file_unique_id IS NOT NULL AND r.file_unique_id IS DISTINCT FROM $6
                                   THEN $7 ELSE COALESCE(release_guid,$7) END,
-                release_category=$8,release_season=$9,
-                release_episode=$10,release_year=$11,release_quality=$12,media_verified_at=now()
+                release_category=COALESCE($8,r.release_category),
+                release_season=CASE WHEN $8::text IS NULL THEN r.release_season ELSE $9 END,
+                release_episode=CASE WHEN $8::text IS NULL THEN r.release_episode ELSE $10 END,
+                release_year=CASE WHEN $8::text IS NULL THEN r.release_year ELSE COALESCE($11,r.release_year) END,
+                release_quality=$12,media_verified_at=now()
                 WHERE r.id=$1 AND r.state='running' AND EXISTS(SELECT 1 FROM bot_index_bots b
                     JOIN bot_index_subscriptions s ON s.bot_id=b.bot_id
                     WHERE b.bot_id=r.bot_id AND b.verified AND b.health='live' AND s.account_id=r.account_id)

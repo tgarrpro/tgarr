@@ -50,7 +50,15 @@ class Media(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot_media.tv_metadata(title),{'type':'tv','season':1,'episode':58})
         self.assertEqual(bot_media.tv_metadata('三国演义 第2季 5 电视剧')['season'],2)
         self.assertIsNone(bot_media.tv_metadata('阿凡达 2 电影'))
-        self.assertIsNone(bot_media.tv_metadata('三国演义 61'))
+        # a bare number is how most links name an episode; it is offered only to a search for a series of exactly that name
+        self.assertEqual(bot_media.tv_metadata('三国演义 61'),{'type':'tv','season':1,'episode':61})
+        self.assertIsNone(bot_media.tv_metadata('流浪地球 2019'))
+        bare=SimpleNamespace(video=SimpleNamespace(file_name='61.mp4'),document=None,caption='三国演义 61')
+        self.assertTrue(bot_media._title_matches('三国演义 61',bare))
+        bare.caption='别的剧 61'
+        self.assertFalse(bot_media._title_matches('三国演义 61',bare))
+        bare.caption='三国演义 62'; bare.video.file_name='62.mp4'
+        self.assertFalse(bot_media._title_matches('三国演义 61',bare))
         file=SimpleNamespace(video=SimpleNamespace(file_name='58.mp4'),document=None,caption='三国演义')
         self.assertTrue(bot_media._title_matches(title,file))
         file.caption='别的剧'

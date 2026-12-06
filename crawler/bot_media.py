@@ -5,6 +5,7 @@ silently skipped; a caller must verify the local subscription before use.
 """
 import asyncio
 import re
+import bot_link_title
 import secrets
 import time
 import weakref
@@ -66,13 +67,9 @@ def _season(value):
 
 
 def tv_metadata(value):
-    """Recognize an explicit sotv-style 'series number 电视剧' title."""
-    if not isinstance(value,str): return None
-    match=_BARE_TV.fullmatch(value.strip())
-    if not match or len(match.group('title').strip())<2: return None
-    episode=int(match.group('episode'))
-    if episode<=0: return None
-    return {'type':'tv','season':_season(match.group('title')) or 1,'episode':episode}
+    """A link named as one episode: "series 7 电视剧", "series 13", "series 第二季 第1集" ..."""
+    named=bot_link_title.parse(value)
+    return {'type':'tv','season':named['season'],'episode':named['episode']} if named else None
 
 
 def _title_matches(title,message):
@@ -81,6 +78,8 @@ def _title_matches(title,message):
     filename=getattr(media,'file_name',None) or ''
     caption=getattr(message,'caption',None) or ''
     expected=_episode(title)
+    named=bot_link_title.parse(title) if expected is None else None       # "series 13"
+    if named: expected=named['episode']
     actual=_episode(filename)
     if actual is None: actual=_episode(caption)
     if actual is None:
@@ -93,7 +92,7 @@ def _title_matches(title,message):
         season=_season(title)
         if season is not None and _season(filename+' '+caption)!=season: return False
         bare=_BARE_TV.fullmatch(title.strip())
-        series=normalized(_SEASON.sub('',bare.group('title') if bare else _EPISODE.sub('',title)))
+        series=normalized(named['series'] if named else _SEASON.sub('',bare.group('title') if bare else _EPISODE.sub('',title)))
         return len(series)>=2 and series in text
     wanted=normalized(title)
     return len(wanted)>=4 and wanted in text
