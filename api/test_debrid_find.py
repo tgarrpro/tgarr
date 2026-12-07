@@ -37,7 +37,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    return 200,None,REPLY
   results,failed=await find.search([FEED,'http://broken:1/x'],'KEY','music',' so   NG ',get)
   self.assertEqual(failed,1)
-  self.assertIn('cat=3000',asked[0]); self.assertIn('q=so+NG',asked[0]); self.assertIn('apikey=KEY',asked[0])
+  self.assertIn('cat=3000',asked[0]); self.assertIn('q=so+NG',asked[0]); self.assertIn('apikey=KEY',asked[0]); self.assertIn('limit=1000',asked[0])
   # a site that finds nothing answers with whatever is popular: only what is named for the search is listed
   self.assertEqual([r['title'] for r in results],['Songs'])
   self.assertIs(find.found(results[0]['token']),results[0]); self.assertEqual(results[0]['kind'],'music')

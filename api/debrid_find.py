@@ -20,7 +20,10 @@ import debrid_identity
 # what is looked for -> (download-client category, Torznab categories)
 KINDS={'books':('books','7000,8000'),'books-18':('books-18','7000,8000,6000'),'music':('music','3000')}
 MAX_FEEDS=20
-MAX_REPLY=4*1024*1024
+MAX_REPLY=16*1024*1024
+# A feed over many sites fills its first hundred with whatever is popular on sites that found
+# nothing; the two real answers of a small site came after them. Ask for many, list what fits.
+ASK_FOR=1000
 KEEP_SECONDS=1800
 KEEP_RESULTS=3000
 _ATTR='{http://torznab.com/schemas/2015/feed}attr'
@@ -100,7 +103,7 @@ async def search(feeds,key,kind,query,get=_get):
     query=' '.join((query or '').split())
     if not 2<=len(query)<=200: raise ValueError('invalid query')
     async def one(feed):
-        url=feed+'/api?'+urllib.parse.urlencode({'t':'search','q':query,'cat':KINDS[kind][1],'limit':'100','apikey':key or ''})
+        url=feed+'/api?'+urllib.parse.urlencode({'t':'search','q':query,'cat':KINDS[kind][1],'limit':str(ASK_FOR),'apikey':key or ''})
         status,_,body=await asyncio.to_thread(get,url)
         if status!=200: raise ValueError('no answer')
         return parse(body,feed)
