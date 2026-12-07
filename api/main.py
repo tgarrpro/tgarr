@@ -534,7 +534,7 @@ import vision  # local module
 DB_DSN = os.environ["DB_DSN"]
 MEILI_URL = os.environ.get("MEILI_URL", "http://meili:7700")
 MEILI_KEY = os.environ.get("MEILI_MASTER_KEY", "")
-TGARR_VERSION = "0.5.21"
+TGARR_VERSION = "0.5.22"
 
 # /app/session/.revoked marker — written by crawler on AuthKeyUnregistered /
 # SessionRevoked / UserDeactivated, deleted by QR re-login success. While
@@ -9911,6 +9911,24 @@ async def api_set_audience(tg_chat_id: int, value: str = Form(...)):
     return {"status": "ok", "audience": value}
 
 
+_BOT_DIALOGS: dict = {}
+
+
+async def _bot_dialogs(account_id, q, adult):
+    """The account's bots with their counts, for the Channels page. Counting the links of a bot
+    that lists tens of thousands takes most of a second for each bot, and the numbers move
+    slowly: one count is kept for five minutes."""
+    key = (account_id, " ".join((q or "").lower().split()), bool(adult))
+    hit = _BOT_DIALOGS.get(key)
+    if hit and time.monotonic() - hit[0] < 300:
+        return hit[1]
+    rows = await bot_catalog.list_dialogs(db_pool, account_id, q=q, adult_enabled=adult, adult_regex=ADULT_TITLE_RX)
+    if len(_BOT_DIALOGS) > 64:
+        _BOT_DIALOGS.clear()
+    _BOT_DIALOGS[key] = (time.monotonic(), rows)
+    return rows
+
+
 @app.get("/channels", response_class=HTMLResponse)
 async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = "films",
                         order: str = "", offset: int = 0, limit: int = 50,
@@ -10164,8 +10182,7 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
     else:
         listing = (f'<div class="ls">{head}{"".join(_row(r) for r in page)}</div>'
                    + _page_nav("/channels", _cqs, page_offset, page_size, len(page), len(view)))
-    owned_bots = await bot_catalog.list_dialogs(db_pool, _me_id(), q=q, adult_enabled=nsfw_on,
-                                                adult_regex=ADULT_TITLE_RX) if show in ('all','joined','subscribed') else []
+    owned_bots = await _bot_dialogs(_me_id(), q, nsfw_on) if show in ('all','joined','subscribed') else []
     bot_rows_html = ''.join(
         f'<div class="ls-row">{_avatar(r["title"])}<div class="ls-main"><div class="ls-title">'
         f'{html.escape(r["title"])}</div><div class="ls-sub">'
@@ -10522,7 +10539,7 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         '    btn.disabled = true;'
         '    try {'
         '      const response = await fetch("/api/bots/" + encodeURIComponent(btn.dataset.id) + (following ? "/unsubscribe" : "/subscribe"), {method:"POST"});'
-        '      if (response.ok) { btn.dataset.following = following ? "0" : "1"; btn.textContent = following ? "+ [[@js:Follow]]" : "??? [[@js:Following]]"; btn.classList.toggle("pri", following); }'
+        '      if (response.ok) { btn.dataset.following = following ? "0" : "1"; btn.textContent = following ? "+ [[@js:Follow]]" : "[[@js:Following]]"; btn.classList.toggle("pri", following); }'
         '    } catch(e) {} finally { btn.disabled = false; }'
         '  };'
         '  window.tgDiscoverSubscribe = async function(btn) {'
@@ -11246,6 +11263,14 @@ async def _usenet_durable_capability():
     return supported
 
 
+def _usenet_index_state(state: str) -> None:
+    """What the shared-index reading is doing or waiting for. Each change is written to the log
+    once: before, a reading that never started left no trace at all."""
+    if _UN_INDEX.get("state") != state:
+        logging.getLogger("tgarr").info("[usenet-index] %s", state)
+    _UN_INDEX["state"] = state
+
+
 async def _usenet_index_worker():
     logu = logging.getLogger("tgarr")
     await asyncio.sleep(40)
@@ -11262,7 +11287,7 @@ async def _usenet_index_worker():
                     logu.warning("[usenet] tidy: %s", e)
             cfg = await _usenet_cfg(fresh=True)
             if not (cfg.get("index") and cfg.get("enabled") and cfg.get("host")):
-                _UN_INDEX["state"] = "off"
+                _usenet_index_state("off")
                 await asyncio.sleep(120)
                 continue
             import usenet_outbox
@@ -11288,18 +11313,18 @@ async def _usenet_index_worker():
             # for 0.5.19: the shared index goes on with those, inside the same daily share.
             durable = await _usenet_durable_capability()
             if durable is None:
-                _UN_INDEX["state"] = "waiting for the registry"
+                _usenet_index_state("waiting for the registry")
                 await asyncio.sleep(3600)
                 continue
             if not durable:
                 async with db_pool.acquire() as conn:
                     room = await usenet_outbox.legacy_room(conn, upload_limit)
                 if room < usenet_outbox.LEGACY_FLOOR:
-                    _UN_INDEX["state"] = "today's share of the upload allowance is used"
+                    _usenet_index_state("today's share of the upload allowance is used")
                     await asyncio.sleep(1800)
                     continue
             if not await _usenet_ready():
-                _UN_INDEX["state"] = "the news server is not answering"
+                _usenet_index_state("the news server is not answering")
                 await asyncio.sleep(300)
                 continue
             # one daily allowance for everything that reads headers from the operator's provider; the shared index
@@ -11313,7 +11338,7 @@ async def _usenet_index_worker():
             iused_n = int(iused.split(":")[1]) if iused.startswith(day + ":") else 0
             budget = min(cfg["per_day"] - used_n, cfg["per_day"] // 2 - iused_n)
             if budget < 100_000:
-                _UN_INDEX["state"] = "today's share of the header allowance is used"
+                _usenet_index_state("today's share of the header allowance is used")
                 await asyncio.sleep(1800)
                 continue
             uuid_ = await _instance_uuid()
@@ -11330,14 +11355,14 @@ async def _usenet_index_worker():
             # again every ten minutes and nothing else was ever read.
             wins = [x for x in wins if time.time() - failed.get(x["id"], 0) > 6 * 3600]
             if not wins:
-                _UN_INDEX["state"] = "nothing to do right now"
+                _usenet_index_state("nothing to do right now")
                 await asyncio.sleep(1800)
                 continue
             w = wins[0]
             if usenet_rules.group_never(w["grp"]):
                 # tgarr.me does not hand such a group out; should one arrive all the same,
                 # it is not read (the lease runs out)
-                _UN_INDEX["state"] = "was handed a group that is not read; waiting"
+                _usenet_index_state("was handed a group that is not read; waiting")
                 await asyncio.sleep(3600)
                 continue
             _UN_INDEX.update(state="reading", window={k:v for k,v in w.items() if k!="report_grant"}, at=time.time())
@@ -11346,7 +11371,7 @@ async def _usenet_index_worker():
             res = await asyncio.to_thread(_usenet_index_window, cfg, w, budget)
             if res.get("skip"):
                 # more than today's share: not read (the lease runs out and the window goes to someone else)
-                _UN_INDEX["state"] = f"a window of {res['need']:,} headers is more than today's share ({budget:,})"
+                _usenet_index_state(f"a window of {res['need']:,} headers is more than today's share ({budget:,})")
                 failed[w["id"]] = time.time()
                 await asyncio.sleep(600)
                 continue
@@ -11385,7 +11410,7 @@ async def _usenet_index_worker():
             logu.info("[usenet-index] window %s indexed locally; %d report chunks queued",w['id'],len(wires))
             await asyncio.sleep(1)
         except Exception as e:
-            _UN_INDEX["state"] = f"waiting after a problem: {type(e).__name__}: {str(e)[:120]}"
+            _usenet_index_state(f"waiting after a problem: {type(e).__name__}: {str(e)[:120]}")
             logu.warning("[usenet-index] %s: %s", type(e).__name__, str(e)[:200])
             if w is not None:
                 if len(failed) > 500:

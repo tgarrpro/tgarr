@@ -47,12 +47,14 @@ async def _stage(pool,account,chosen):
                       WHERE x.bot_id=$2 AND x.start_payload=$3 AND x.title=$4 AND x.health<>'dead')))
                   AND NOT EXISTS(SELECT 1 FROM bot_index_resources dead
                     WHERE dead.bot_id=$2 AND dead.start_payload=$3 AND dead.health='dead')
+                -- a file fetched by an earlier version may have no season or episode recorded: what the
+                -- title says fills such a gap, and nothing that is recorded is changed
                 ON CONFLICT(account_id,bot_id,start_payload) DO UPDATE SET
                   release_guid=COALESCE(bot_media_requests.release_guid,EXCLUDED.release_guid),
-                  release_category=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_category ELSE bot_media_requests.release_category END,
-                  release_season=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_season ELSE bot_media_requests.release_season END,
-                  release_episode=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_episode ELSE bot_media_requests.release_episode END,
-                  release_year=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_year ELSE bot_media_requests.release_year END
+                  release_category=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_category ELSE COALESCE(bot_media_requests.release_category,EXCLUDED.release_category) END,
+                  release_season=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_season ELSE COALESCE(bot_media_requests.release_season,EXCLUDED.release_season) END,
+                  release_episode=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_episode ELSE COALESCE(bot_media_requests.release_episode,EXCLUDED.release_episode) END,
+                  release_year=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_year ELSE COALESCE(bot_media_requests.release_year,EXCLUDED.release_year) END
                 WHERE bot_media_requests.source_title=EXCLUDED.source_title
                   AND bot_media_requests.direct_origin=EXCLUDED.direct_origin
                   AND bot_media_requests.mirror_origin=EXCLUDED.mirror_origin

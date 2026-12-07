@@ -36,6 +36,17 @@ def torrent(job,download_root):
     qstate=_STATES[state]
     if state=='completed' and (not content or not os.path.exists(content)): qstate='error'
     progress=(done/total if total else 0.0)
+    # A torrent the provider had to download first: its half of the way is the provider's own
+    # progress, the other half is the download from the provider to this machine. Sonarr and
+    # Radarr work the percentage out from the size, so the provider's size stands in until
+    # the real one is known. A cached torrent has no provider progress and is not changed.
+    at_provider=job.get('provider_progress'); told=job.get('provider_bytes')
+    if type(at_provider) in (int,float) and 0<=at_provider<=100 and state not in ('completed','failed','ambiguous'):
+        if not total and type(told) is int and 0<told<2**63: total=told
+        local=state in ('ready','downloading') or done>0
+        progress=0.5+0.5*progress if local else at_provider/200
+        done=int(total*progress)
+        if qstate=='metaDL' and at_provider>0: qstate='downloading'
     if state=='completed' and qstate!='error': progress=1.0; done=total
     return {'hash':h,'name':name or h,'category':category,'state':qstate,'progress':progress,
         'size':total,'total_size':total,'completed':done,'amount_left':max(0,total-done),

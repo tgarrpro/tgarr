@@ -24,7 +24,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
   provider=tb.TorBox('token-secret',opener)
   self.assertEqual(await provider.add_magnet('magnet:?xt=urn:btih:'+h),'5')
-  self.assertEqual(requests[0].get_header('User-agent'),'tgarr/0.5.21')
+  self.assertEqual(requests[0].get_header('User-agent'),'tgarr/0.5.22')
   self.assertIn(b'name="seed"\r\n\r\n3\r\n',requests[0].data)
   self.assertNotIn('token-secret',requests[0].full_url)
   manifest=debrid_manifest.parse_info(await provider.info('5',h),'5',h)

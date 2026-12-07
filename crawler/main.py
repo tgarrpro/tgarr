@@ -89,7 +89,7 @@ BACKFILL_LIMIT = int(os.environ.get("TG_BACKFILL_LIMIT", "5000"))
 PARSE_SCORE_MIN = float(os.environ.get("TG_PARSE_SCORE_MIN", "0.30"))
 DOWNLOAD_ROOT = os.environ.get("TG_DOWNLOAD_ROOT", "/downloads/tgarr")
 # Single source for the version this crawler reports to the registry.
-TGARR_VERSION = "0.5.21"
+TGARR_VERSION = "0.5.22"
 TGARR_UA = f"tgarr/{TGARR_VERSION} (+https://tgarr.me)"
 
 # ── adult (NSFW) classification ────────────────────────────────────────
@@ -2537,8 +2537,11 @@ async def backfill_all() -> None:
                    WHERE subscribed = FALSE
                      AND enabled = TRUE
                      AND tg_chat_id <> ALL($1::bigint[])
-                   RETURNING tg_chat_id, title""",
+                   RETURNING tg_chat_id, title, to_jsonb(channels)->>'local_root' AS local_root""",
                 ids_list)
+            # a shelf of the user's own files or of Usenet or Debrid downloads is no Telegram chat:
+            # it is never read from Telegram, and it is not a chat the account has left
+            stale = [s for s in stale if not s["local_root"]]
             rejoined = await conn.fetch(
                 """UPDATE channels SET enabled = TRUE
                    WHERE subscribed = FALSE

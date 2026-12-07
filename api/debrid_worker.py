@@ -112,7 +112,8 @@ async def poll_once(pool,provider,binding=None):
         state=manifest['status']; files=manifest['files']
         if manifest['progress'] is not None and state not in ('downloaded','magnet_error','error','virus','dead'):
             async with pool.acquire() as conn:
-                await debrid_jobs.note_progress(conn,info_hash,provider_id,manifest['progress'])
+                size=sum(f['size'] for f in files if f['selected']) or sum(f['size'] for f in files)
+                await debrid_jobs.note_progress(conn,info_hash,provider_id,manifest['progress'],size if 0<size<2**63 else None)
         if state in ('magnet_error','error','virus','dead'): return await finish('failed')
         if state=='waiting_files_selection':
             if not files: return await finish('waiting',300)

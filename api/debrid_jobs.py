@@ -24,6 +24,7 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAU
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_queued BOOLEAN NOT NULL DEFAULT false;
 -- how far the provider's own download has got (percent), and when that last went up
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_progress REAL;
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS provider_bytes BIGINT;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS progress_at TIMESTAMPTZ;
 -- for tgarr's own shelves (debrid_library.py): the pack's files, those to fetch, whether a
 -- person must still choose, and whether what arrived has been put on the shelf
@@ -101,7 +102,7 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
                        'waiting' if existing['provider_id'] else 'pending')
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
                     provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,provider_queued=false,
-                    provider_progress=NULL,progress_at=NULL,
+                    provider_progress=NULL,provider_bytes=NULL,progress_at=NULL,
                     files=NULL,chosen=NULL,fetched=NULL,awaiting_choice=false,in_library=false,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
                     updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
@@ -237,13 +238,15 @@ async def claim_poll(conn,binding=None):
           ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,category''',provider,fingerprint)
 
 
-async def note_progress(conn,info_hash,provider_id,progress):
-    """Remember how far the provider has got; the clock starts again each time it gets further."""
+async def note_progress(conn,info_hash,provider_id,progress,size=None):
+    """Remember how far the provider has got, and how large it says the download is; the clock
+    starts again each time it gets further."""
     if type(progress) is not float or not 0<=progress<=100: raise ValueError('invalid progress')
-    await conn.execute('''UPDATE debrid_jobs SET
+    if size is not None and (type(size) is not int or not 0<size<2**63): raise ValueError('invalid size')
+    await conn.execute('''UPDATE debrid_jobs SET provider_bytes=COALESCE($4,provider_bytes),
         progress_at=CASE WHEN provider_progress IS NULL OR $3>provider_progress OR progress_at IS NULL THEN now() ELSE progress_at END,
         provider_progress=GREATEST(COALESCE(provider_progress,0),$3)
-        WHERE info_hash=$1 AND provider_id=$2''',info_hash,provider_id,progress)
+        WHERE info_hash=$1 AND provider_id=$2''',info_hash,provider_id,progress,size)
 
 
 async def claim_stalled(conn,binding=None):
