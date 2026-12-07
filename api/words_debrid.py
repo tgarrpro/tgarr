@@ -1,5 +1,6 @@
 """Debrid settings; untranslated languages fall back to English."""
 _ZH={
+ 'more files':('再选文件','再選檔案'),
  'Saved':('已保存','已儲存'),
  'Find books and music':('找书和音乐', '找書和音樂'),
  'Books (18+)':('图书（18+）', '圖書（18+）'),

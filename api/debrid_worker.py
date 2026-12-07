@@ -227,7 +227,7 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
         files=[f for f in manifest['files'] if f['selected']]
         links=manifest['links']
         if manifest['status']!='downloaded' or not files or len(files)!=len(links): return await finish(why='the provider no longer lists it as ready')
-        keep=debrid_library.chosen_of(job)
+        keep=debrid_library.to_fetch(job)
         if keep is not None:
             pairs=[(f,l) for f,l in zip(files,links) if f['path'] in keep]
             if len(pairs)!=len(keep): return await finish(why='the chosen files are no longer all there')
@@ -260,7 +260,9 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
             completed+=file['size']
             async with pool.acquire() as conn:
                 if not await debrid_jobs.download_progress(conn,info_hash,provider_id,completed): return 'stale'
-        path='tgarr/debrid-'+info_hash+'/' + (files[0]['path'] if len(files)==1 else '')
+        # a pack of which some files were fetched earlier stays a folder
+        alone=len(files)==1 and not (job.get('fetched') if hasattr(job,'get') else None)
+        path='tgarr/debrid-'+info_hash+'/' + (files[0]['path'] if alone else '')
         return await finish(path)
     except Exception as error:
         # Temporary links, response data and credentials must never enter logs.

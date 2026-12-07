@@ -67,6 +67,28 @@ async def main():
         assert [r['info_hash'] for r in await lib.unshelved(c)]==[h]
         await lib.shelved(c,h)
         assert await lib.unshelved(c)==[]
+        # more of a finished pack: only what is not here yet is fetched, and it is shelved again
+        pack=await lib.listing(c,h)
+        assert pack['more'] and not pack['awaiting'] and [f['chosen'] for f in pack['files']].count(True)==2
+        assert not await lib.more(c,h,['Mag/1953-03.pdf'])                     # that one is here already
+        try:
+            await lib.more(c,h,['Mag/not there.pdf']); raise AssertionError('more must name files of the pack')
+        except ValueError: pass
+        assert await lib.more(c,h,['Mag/1953-03.pdf','Mag/1953-09.pdf'])
+        row=await c.fetchrow('SELECT state,total_bytes,in_library,chosen,fetched FROM debrid_jobs WHERE info_hash=$1',h)
+        assert (row['state'],row['total_bytes'],row['in_library'])==('ready',G//6,False)
+        assert len(json.loads(row['chosen']))==3 and len(json.loads(row['fetched']))==2
+        assert not await lib.more(c,h,['Mag/1953-10.pdf'])                     # not while it is on its way
+        p.asked.clear(); got.clear()
+        with tempfile.TemporaryDirectory() as root:
+            assert await debrid_worker.download_once(Pool(),p,root,transfer)=='completed'
+            assert os.listdir(os.path.join(root,'tgarr','debrid-'+h,'Mag'))==['1953-09.pdf']
+        assert p.asked==[9] and len(got)==1
+        row=await c.fetchrow('SELECT content_path,chosen FROM debrid_jobs WHERE info_hash=$1',h)
+        assert row['content_path']=='tgarr/debrid-'+h+'/'                      # still the folder, not the one new file
+        assert lib.chosen_of(row)=={'Mag/1953-03.pdf','Mag/1953-07.pdf','Mag/1953-09.pdf'}   # all three are shelved
+        assert [r['info_hash'] for r in await lib.unshelved(c)]==[h]
+        await lib.shelved(c,h)
         # a job for Sonarr is none of this: no list kept, nothing to choose, nothing shelved
         h2='2'*40
         class Tv(Provider):

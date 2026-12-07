@@ -72,7 +72,8 @@ async def listing(conn,info_hash):
             'shown':bool(localfiles.classify(f['path'],known_only=True))} for f in _files(row['files'])]
     files.sort(key=lambda f:_path_order(f['path']))        # the provider's own order means nothing to a reader
     return {'name':row['name'] or info_hash,'category':row['category'],'awaiting':bool(row['awaiting_choice']) and row['state']=='ready',
-            'files':files}
+            # a finished pack of which some files were left out: more of it can be asked for
+            'more':row['state']=='completed' and any(not f['chosen'] for f in files),'files':files}
 
 
 async def choose(conn,info_hash,paths):
@@ -90,6 +91,34 @@ async def choose(conn,info_hash,paths):
         await conn.execute('''UPDATE debrid_jobs SET chosen=$2::jsonb,total_bytes=$3,completed_bytes=0,awaiting_choice=false,
             retry_after=NULL,updated_at=now() WHERE info_hash=$1''',info_hash,json.dumps(keep),sum(size[p] for p in keep))
     return True
+
+
+async def more(conn,info_hash,paths):
+    """Ask for further files of a pack that is finished. What is already on the disk is not fetched again."""
+    if not isinstance(info_hash,str) or not _HASH.fullmatch(info_hash): raise ValueError('invalid hash')
+    if not isinstance(paths,list) or not paths or len(paths)>10_000 or any(not isinstance(p,str) for p in paths):
+        raise ValueError('nothing chosen')
+    async with conn.transaction():
+        row=await conn.fetchrow("""SELECT files,chosen,category FROM debrid_jobs WHERE info_hash=$1 AND state='completed'
+            AND files IS NOT NULL AND provider_id IS NOT NULL FOR UPDATE""",info_hash)
+        if not row or not root_of(row['category']): return False
+        size={f['path']:f['size'] for f in _files(row['files'])}
+        have=_files(row['chosen']) if row['chosen'] is not None else list(size)
+        new=[p for p in dict.fromkeys(paths) if p not in set(have)]
+        if any(p not in size for p in new): raise ValueError('not a file of this pack')
+        if not new: return False
+        await conn.execute("""UPDATE debrid_jobs SET fetched=$2::jsonb,chosen=$3::jsonb,total_bytes=$4,completed_bytes=0,
+            state='ready',in_library=false,attempts=0,retry_after=NULL,finished_at=NULL,updated_at=now() WHERE info_hash=$1""",
+            info_hash,json.dumps(have),json.dumps(have+new),sum(size[p] for p in new))
+    return True
+
+
+def to_fetch(job):
+    """The paths a claimed job still has to fetch, or None for all of them."""
+    keep=chosen_of(job)
+    value=job.get('fetched') if hasattr(job,'get') else None
+    if keep is None or value is None: return keep
+    return keep-set(_files(value))
 
 
 def chosen_of(job):

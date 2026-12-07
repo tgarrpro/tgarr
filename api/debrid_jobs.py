@@ -31,6 +31,8 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS files JSONB;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS chosen JSONB;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS awaiting_choice BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS in_library BOOLEAN NOT NULL DEFAULT false;
+-- the chosen files that are already on the disk, when more of a finished pack are asked for
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS fetched JSONB;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -100,7 +102,7 @@ async def enqueue(conn,*,magnet=None,torrent=None,category=None,name=None,bindin
                 await conn.execute('''UPDATE debrid_jobs SET magnet=$2,torrent=$3,category=$4,name=$5,state=$6,
                     provider_id=CASE WHEN $7 THEN NULL ELSE provider_id END,attempts=0,provider_queued=false,
                     provider_progress=NULL,progress_at=NULL,
-                    files=NULL,chosen=NULL,awaiting_choice=false,in_library=false,
+                    files=NULL,chosen=NULL,fetched=NULL,awaiting_choice=false,in_library=false,
                     completed_bytes=0,content_path=NULL,finished_at=NULL,retry_after=NULL,deleted_previous_state=NULL,
                     updated_at=now() WHERE info_hash=$1''',info_hash,magnet,torrent,category,name,state,was_failed)
                 await conn.execute('DELETE FROM debrid_job_attempts WHERE info_hash=$1',info_hash)
@@ -302,7 +304,7 @@ async def claim_download(conn,binding=None):
         WHERE info_hash=(SELECT info_hash FROM debrid_jobs WHERE state='ready' AND provider_id IS NOT NULL
           AND NOT awaiting_choice
           AND (retry_after IS NULL OR retry_after<=now()) AND ($2::text IS NULL OR provider=$1 AND account_fingerprint=$2)
-          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,total_bytes,chosen''',provider,fingerprint)
+          ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING info_hash,provider_id,total_bytes,chosen,fetched''',provider,fingerprint)
 
 
 async def download_progress(conn,info_hash,provider_id,completed):

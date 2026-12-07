@@ -7225,12 +7225,13 @@ async def debrid_files_page(info_hash: str):
     rows = []
     for i, f in enumerate(pack["files"]):
         tick = " checked" if f["chosen"] else ""
-        off = "" if pack["awaiting"] else " disabled"
+        # of a finished pack, what is here already stays ticked; the rest can be added
+        off = "" if pack["awaiting"] or (pack["more"] and not f["chosen"]) else " disabled"
         rows.append(f'<label class="dbf-row"><input type="checkbox" name="f" value="{i}" data-size="{f["size"]}"{tick}{off}>'
                     f'<span class="dbf-name">{html.escape(f["path"])}</span><span class="dbf-size">{_fmt_size(f["size"])}</span></label>')
     total = sum(f["size"] for f in pack["files"])
-    head = (f'<p class="muted">{_t("choose files")} &middot; {len(pack["files"])} {_t("files")} &middot; {_fmt_size(total)}</p>')
-    if pack["awaiting"]:
+    head = (f'<p class="muted">{_t("more files") if pack["more"] else _t("choose files")} &middot; {len(pack["files"])} {_t("files")} &middot; {_fmt_size(total)}</p>')
+    if pack["awaiting"] or pack["more"]:
         controls = (f'<div class="dbf-bar"><button type="button" class="btn" onclick="dbfAll(true)">{_t("select all")}</button>'
                     f'<button type="button" class="btn" onclick="dbfAll(false)">{_t("select none")}</button>'
                     f'<input type="search" id="dbf-q" class="dbf-field" placeholder="{_t("filter")}" oninput="dbfFilter()">'
@@ -7248,10 +7249,10 @@ async def debrid_files_page(info_hash: str):
             f'<form method="post" action="/api/debrid/files/{html.escape(info_hash.lower())}">{controls}'
             f'<div id="dbf-list">{"".join(rows)}</div></form>'
             '<script>function dbfBoxes(){return Array.prototype.slice.call(document.querySelectorAll("#dbf-list input"))}'
-            'function dbfSum(){var n=0,b=0;dbfBoxes().forEach(function(x){if(x.checked){n++;b+=+x.dataset.size}});'
+            'function dbfSum(){var n=0,b=0;dbfBoxes().forEach(function(x){if(x.checked&&!x.disabled){n++;b+=+x.dataset.size}});'
             'var u=["B","KB","MB","GB","TB"],i=0;while(b>=1024&&i<4){b/=1024;i++}'
             'var e=document.getElementById("dbf-sum");if(e)e.textContent=n+" \u00b7 "+b.toFixed(i?1:0)+" "+u[i]}'
-            'function dbfAll(v){dbfBoxes().forEach(function(x){if(x.parentNode.style.display!=="none")x.checked=v});dbfSum()}'
+            'function dbfAll(v){dbfBoxes().forEach(function(x){if(!x.disabled&&x.parentNode.style.display!=="none")x.checked=v});dbfSum()}'
             'function dbfFilter(){var q=document.getElementById("dbf-q").value.toLowerCase();dbfBoxes().forEach(function(x){'
             'x.parentNode.style.display=x.parentNode.textContent.toLowerCase().indexOf(q)<0?"none":""})}'
             'document.addEventListener("change",dbfSum);dbfSum()</script>')
@@ -7268,12 +7269,13 @@ async def debrid_files_choose(info_hash: str, request: Request):
         return JSONResponse({"status": "error", "message": "invalid choice"}, status_code=400)
     async with db_pool.acquire() as conn:
         pack = await debrid_library.listing(conn, info_hash.lower())
-        if not pack or not pack["awaiting"]:
+        if not pack or not (pack["awaiting"] or pack["more"]):
             return JSONResponse({"status": "not_found"}, status_code=404)
         if not picks or picks[0] < 0 or picks[-1] >= len(pack["files"]):
             return RedirectResponse(f"/downloads/debrid/{info_hash.lower()}/files", status_code=303)
         try:
-            ok = await debrid_library.choose(conn, info_hash.lower(), [pack["files"][i]["path"] for i in picks])
+            ok = await (debrid_library.choose if pack["awaiting"] else debrid_library.more)(
+                conn, info_hash.lower(), [pack["files"][i]["path"] for i in picks])
         except ValueError:
             ok = False
     if not ok:
