@@ -22,7 +22,7 @@ async def ensure_schema(conn): await conn.execute(SCHEMA)
 
 
 def download_id(guid,attempt=0):
-    """The id Sonarr/Radarr know a grab by. A link grabbed again after it failed or was removed gets
+    """The id Sonarr/Radarr know a grab by. A link grabbed again after it failed gets
     a new one: Sonarr keeps "failed" against an id for as long as it runs, and a file that then
     arrived under the same id was never imported (19 episodes waited until Sonarr was restarted)."""
     return f'tgarr-{guid}' if not attempt else f'tgarr-{guid}-r{int(attempt)}'
@@ -78,7 +78,7 @@ async def enqueue(conn,account,request_id,guid,category,allow_unresolved=False):
             VALUES($1,$2,$3,$4) ON CONFLICT(request_id) DO UPDATE SET category=COALESCE(EXCLUDED.category,bot_arr_jobs.category),
             state=CASE WHEN bot_arr_jobs.state='downloading' THEN 'downloading' WHEN $5 THEN 'completed' ELSE 'pending' END,
             release_guid=EXCLUDED.release_guid,
-            attempt=bot_arr_jobs.attempt+CASE WHEN bot_arr_jobs.state IN ('failed','cancelled') THEN 1 ELSE 0 END,
+            attempt=bot_arr_jobs.attempt+CASE WHEN bot_arr_jobs.state='failed' THEN 1 ELSE 0 END,
             output_path=CASE WHEN $5 THEN bot_arr_jobs.output_path ELSE NULL END,
             hidden=false,requested_at=now()''',request_id,account,guid,category,completed)
         await conn.execute('''UPDATE bot_media_requests SET download_persistent=true,
