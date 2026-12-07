@@ -3364,7 +3364,8 @@ async def bot_media_report_worker() -> None:
 async def bot_media_download_worker() -> None:
     import bot_media_download
     await bot_media_download.worker(db_pool, app, _mtproto, CURRENT_USER_ID, log,
-                                    _pyrogram_transfer_guard, _pyrogram_transfer_empty)
+                                    _pyrogram_transfer_guard, _pyrogram_transfer_empty,
+                                    stream=_stream_media_fast)
 
 
 async def bot_known_identity_worker() -> None:
