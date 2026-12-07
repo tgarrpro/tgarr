@@ -29,7 +29,7 @@ class Media(unittest.IsolatedAsyncioTestCase):
         bot_media._identity_cache.clear()
         bot_media._account_identity_cache.clear()
 
-    async def test_background_reuses_verified_identity_but_manual_rechecks(self):
+    async def test_a_verified_identity_is_reused_for_a_quarter_of_an_hour(self):
         class CountingClient(Client):
             def __init__(self): super().__init__();self.me_calls=0;self.user_calls=0
             async def get_me(self): self.me_calls+=1;return await super().get_me()
@@ -41,8 +41,9 @@ class Media(unittest.IsolatedAsyncioTestCase):
         client.bot=43;client.messages=[reply(chat=43,sender=43)]
         self.assertIsNotNone(await bot_media.resolve(client,limited,1,43,'otherbot','payload',timeout=.05,background=True))
         self.assertEqual((client.me_calls,client.user_calls),(1,2))
+        # a grabbed link uses what is already known too: a whole series asked get_me into FloodWait
         self.assertIsNotNone(await bot_media.resolve(client,limited,1,43,'otherbot','payload',timeout=.05,background=False))
-        self.assertEqual((client.me_calls,client.user_calls),(2,3))
+        self.assertEqual((client.me_calls,client.user_calls),(1,2))
 
     def test_sotv_television_title_exposes_episode_without_guessing_movie_sequels(self):
         title='三国演义 58 电视剧'

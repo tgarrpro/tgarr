@@ -367,7 +367,7 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                 WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred,
                 # today's requests to bots are used up: nothing can change before the day turns (UTC),
                 # and trying each waiting link every few minutes only filled the log
-                outcome.startswith('exception_DailyBudgetExhausted'))
+                outcome=='exception_DailyBudgetExhausted')
             asks=gate(trace)
             if asks:
                 # The bot wants something of the person first (subscribe to a channel, as a rule).

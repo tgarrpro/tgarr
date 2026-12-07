@@ -204,15 +204,17 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
         try:
             key=(id(client),account,bot,username)
             account_key=(id(client),account)
-            account_cached=background and _account_identity_cache.get(account_key,0)>time.monotonic()
+            # Who the session is and who the bot is do not change from one link to the next: asked
+            # for every link of a series, Telegram answered get_me with FloodWait. Both are now
+            # remembered for a quarter of an hour for grabbed links too, as for background checks.
+            account_cached=_account_identity_cache.get(account_key,0)>time.monotonic()
             if not account_cached:
                 mark('account')
                 me=await asyncio.wait_for(limited_call('get_me',client.get_me,wait=False,user=not background),timeout=5)
                 if getattr(me,'id',None)!=account: mark('account_mismatch'); return None
-                if background:
-                    if len(_account_identity_cache)>=128: _account_identity_cache.clear()
-                    _account_identity_cache[account_key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
-            cached=background and _identity_cache.get(key,0)>time.monotonic()
+                if len(_account_identity_cache)>=128: _account_identity_cache.clear()
+                _account_identity_cache[account_key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
+            cached=_identity_cache.get(key,0)>time.monotonic()
             if not cached:
                 mark('identity')
                 user=await asyncio.wait_for(limited_call('resolveUsername',lambda:client.get_users(username),
@@ -220,9 +222,8 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                 if getattr(user,'id',None)!=bot or getattr(user,'is_bot',None) is not True:
                     mark('identity_mismatch')
                     return None
-                if background:
-                    if len(_identity_cache)>=512: _identity_cache.clear()
-                    _identity_cache[key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
+                if len(_identity_cache)>=512: _identity_cache.clear()
+                _identity_cache[key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
             async def history():
                 return await _recent_history(client,bot)
             recent=await asyncio.wait_for(limited_call('get_chat_history',history,wait=False,user=not background),timeout=5)
@@ -338,6 +339,8 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
             else: mark('bot_sent_nothing')
             mark('timeout')
         except Exception as error:
-            mark('exception_'+type(error).__name__)
+            # the limiter uses one error for "today's count is used up" and for "this call is
+            # paused for some seconds after a FloodWait": only the first lasts until the day turns
+            mark('exception_'+type(error).__name__+('_paused' if 'paused for' in str(error) else ''))
             return None
     return None
