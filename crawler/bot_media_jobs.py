@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS bot_media_bot_backoff (
  retry_after TIMESTAMPTZ NOT NULL DEFAULT now(),PRIMARY KEY(account_id,bot_id)
 );
 ALTER TABLE bot_media_bot_backoff ADD COLUMN IF NOT EXISTS note TEXT;
+-- What bots answer when they do not simply send the file, counted for each bot and kind of
+-- answer. Kept on this machine only: it shows which behaviours are worth supporting next.
+CREATE TABLE IF NOT EXISTS bot_answer_kinds (
+ account_id BIGINT NOT NULL,bot_id BIGINT NOT NULL,kind TEXT NOT NULL,seen INTEGER NOT NULL DEFAULT 0,
+ messages INTEGER NOT NULL DEFAULT 0,buttons INTEGER NOT NULL DEFAULT 0,links INTEGER NOT NULL DEFAULT 0,
+ sample TEXT NOT NULL DEFAULT '',first_at TIMESTAMPTZ NOT NULL DEFAULT now(),last_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(account_id,bot_id,kind)
+);
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS chat_id BIGINT;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS sender_id BIGINT;
@@ -287,12 +295,13 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                          ({bot_direct_local.public_candidate_sql('r')} OR {bot_direct_local.candidate_sql('r',False)})''',account)
                 return False
             await conn.execute("UPDATE bot_media_requests SET state='running',updated_at=now() WHERE id=$1",row['id'])
-    trace=[]
+    trace=[]; shapes=[]
     try:
         args={'expected_title':row['source_title']}
         if resolve is bot_media.resolve:
             args['trace']=trace.append
             args['auto_subscribe']=os.environ.get('TGARR_BOT_AUTO_SUBSCRIBE','1')!='0'
+            args['observe']=shapes.append
             args['background']=row['auto_index']
             if row['auto_index']:
                 args['timeout']=30
@@ -306,6 +315,15 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
     except Exception:
         message=None
     media=bot_media._media(message) if message else None
+    if shapes:
+        try:
+            shape=shapes[-1]
+            async with pool.acquire() as conn:
+                await conn.execute('''INSERT INTO bot_answer_kinds(account_id,bot_id,kind,seen,messages,buttons,links,sample)
+                    VALUES($1,$2,$3,1,$4,$5,$6,$7) ON CONFLICT(account_id,bot_id,kind) DO UPDATE SET seen=bot_answer_kinds.seen+1,
+                      messages=$4,buttons=$5,links=$6,sample=$7,last_at=now()''',account,row['bot_id'],shape['kind'],
+                    shape['messages'],shape['buttons'],shape['links'],shape['sample'])
+        except Exception: pass
     mid=getattr(message,'id',None) if message else None
     if type(mid) is not int or not 0<mid<2**31: media=None
     if not media and trace:

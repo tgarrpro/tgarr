@@ -200,6 +200,19 @@ class Gate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got,['somechannel','https://t.me/+AbCdEfGhIjKl'])
         self.assertEqual(bot_media.gate_channels(self.answer(['https://t.me/somechannel'],text='searching')),[])
 
+    def test_kinds_of_answer(self):
+        kind=lambda *m,**k:bot_media.answer_shape(list(m),**k)['kind']
+        self.assertEqual(kind(self.answer(['https://t.me/somechannel'])),'subscribe_first')
+        self.assertEqual(kind(self.answer([],text='今日次数已达上限，明天再来')),'daily_limit')
+        self.assertEqual(kind(self.answer([],text='请输入验证码')),'verify_first')
+        self.assertEqual(kind(self.answer([],text='资源在这里 https://pan.example.com/s/abc')),'outside_telegram')
+        self.assertEqual(kind(self.answer(['https://pan.example.com/s/abc'],text='点击下载')),'outside_telegram')
+        self.assertEqual(kind(self.answer(['https://t.me/x_channel'],text='点击观看')),'buttons_only')
+        self.assertEqual(kind(self.answer([],text='正在处理')),'text_only')
+        self.assertEqual(kind(),'no_answer'); self.assertEqual(kind(files=3),'several_files')
+        shape=bot_media.answer_shape([self.answer(['https://t.me/somechannel'])])
+        self.assertEqual((shape['messages'],shape['links'],shape['buttons']),(1,1,0))
+
     async def test_subscribes_and_asks_again_later(self):
         client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]
         async def join(name): client.joined.append(name)
@@ -210,6 +223,10 @@ class Gate(unittest.IsolatedAsyncioTestCase):
         got=await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,trace=trace.append,auto_subscribe=True)
         self.assertIsNone(got); self.assertEqual(client.joined,['somechannel'])
         self.assertIn('join_chat',names); self.assertEqual(trace[-1],'subscribed channels=1')
+        seen=[]
+        client.messages=[self.answer(['https://t.me/somechannel'])]
+        await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,observe=seen.append)
+        self.assertEqual(seen[-1]['kind'],'subscribe_first')
         # switched off, or a background check: nothing is joined, and the answer is only named
         for extra in ({'auto_subscribe':False},{'auto_subscribe':True,'background':True}):
             client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]; client.join_chat=join
