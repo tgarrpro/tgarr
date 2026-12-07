@@ -270,8 +270,12 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                     if time.time()-date.timestamp()<QUIET_SECONDS: mark('recent_outgoing'); return None
                     break
             mark('send')
+            # One request a minute goes to bots, and the day's count is taken before the wait for
+            # that turn. With five seconds here a grabbed link gave up before its turn came, and
+            # each try still counted: 74 of the day's requests went in twenty minutes for nothing.
+            # A grabbed link now waits for its turn; a background check keeps the short wait.
             request_id=await asyncio.wait_for(limited_call('bot_start',lambda:_start_link(client,bot,start),
-                                                         wait=False,user=not background),timeout=5)
+                                                         wait=False,user=not background),timeout=5 if background else 75)
             mark('sent')
             if type(request_id) is not int or request_id<=0: mark('invalid_sent_id'); return None
             if on_sent is not None:
