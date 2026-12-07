@@ -4687,7 +4687,7 @@ async def epub_render(msg_id: int, request: Request):
 # untouched in the browser's own viewer (text selection, search, printing).
 # ════════════════════════════════════════════════════════════════════
 _PDF_INFO_CACHE: dict = {}            # path -> (mtime, info)
-_PDF_PAGE_CACHE: "collections.OrderedDict" = None
+_PDF_PAGE_CACHE = None            # an OrderedDict once the first page is drawn
 _PDF_PAGE_CACHE_MAX = 48
 _PDF_RENDER_SEM = None
 _PDF_WIDTHS = (800, 1000, 1200, 1400, 1600, 1800, 2000, 2400, 2800, 3200)
@@ -7192,10 +7192,10 @@ async def debrid_find_search(kind: str = "books", q: str = ""):
 
     async def lines():
         if not feeds:
-            yield json.dumps({"done": 0, "sites": 0, "results": []}) + "\n"
+            yield _json.dumps({"done": 0, "sites": 0, "results": []}) + "\n"
             return
         async for name, done, total, new in debrid_find.search_each(feeds, key, kind, q):
-            yield json.dumps({"site": name, "done": done, "sites": total, "failed": new is None,
+            yield _json.dumps({"site": name, "done": done, "sites": total, "failed": new is None,
                               "results": [{"title": r["title"], "size": r["size"], "seeders": r["seeders"],
                                            "indexer": r["indexer"], "token": r["token"]} for r in (new or [])]}) + "\n"
     return StreamingResponse(lines(), media_type="application/x-ndjson",
