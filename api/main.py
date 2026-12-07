@@ -17213,12 +17213,14 @@ async def _archive_activity() -> tuple:
 @app.get("/downloads", response_class=HTMLResponse)
 async def page_downloads(tab: str = "players", q: Optional[str] = None,
                          kind: Optional[str] = None, sort: str = "recent",
-                         fav: int = 0, offset: int = 0, limit: int = 50):
+                         fav: int = 0, offset: int = 0, limit: int = 50, show: str = "all"):
     # signed out: what is already saved from public channels can still be
     # opened; nothing can be fetched, paused or removed
     ro = not _signed_in()
     async with db_pool.acquire() as conn:
-        debrid_enabled, debrid_rows = await debrid_downloads.load(conn)
+        _t("active")          # a group of the Debrid list (debrid_downloads.bar asks for it by name)
+        debrid_enabled, debrid_rows, debrid_info = await debrid_downloads.page(
+            conn, q if tab == "debrid" else None, show, offset if tab == "debrid" else 0)
     tab = ("debrid" if tab == "debrid" and debrid_enabled else
            "archive" if tab == "archive" else "grabs" if (tab == "grabs" and not ro) else "players")
     # (the Internet Archive needs no account: its tab is there signed in or not)
@@ -17598,20 +17600,20 @@ function dlAct(id, action){
                 + (f' <span style="font-size:12px;opacity:.7">{n}</span>' if n else '') + '</a>')
     tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
             + _tab("players", _t("Opened in players"), len(fetches))
-            + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
+            + (_tab("debrid", "Debrid", debrid_info['busy']) if debrid_enabled else '')
             + _tab("grabs", _t("Grabs (Sonarr · Radarr · Grab button)"), len(active))
             + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>')
     if ro:
         tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
                 + _tab("players", _t("Opened in players"), len(fetches))
-                + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
+                + (_tab("debrid", "Debrid", debrid_info['busy']) if debrid_enabled else '')
                 + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>'
                 + ('' if tab == 'debrid' else '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;'
                 'padding:12px 16px;margin-bottom:20px;color:var(--muted);font-size:14px">'
                 + _dl_html(_t("Not signed in: files already saved from public channels can be opened and downloaded. {a}Sign in to Telegram{b} to fetch more or to remove any.", a="\x01", b="\x02"),
                            '<a href="/login">', '</a>') + '</div>'))
     if tab == "debrid":
-        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{len(debrid_rows)}</span> <a class="pill accent" href="/downloads/debrid/find">{_t("Find books and music")} &rarr;</a></h2>{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{refresh_js}'
+        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{debrid_info['counts']['all']:,}</span> <a class="pill accent" href="/downloads/debrid/find">{_t("Find books and music")} &rarr;</a></h2>{debrid_downloads.bar(debrid_info, _t)}{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{_page_nav("/downloads", lambda offset=None: "?" + urllib.parse.urlencode({k: v for k, v in (("tab", "debrid"), ("show", debrid_info["show"]), ("q", debrid_info["q"]), ("offset", offset)) if v}), debrid_info["offset"], debrid_info["limit"], len(debrid_rows), debrid_info["total"])}{refresh_js}'
     elif tab == "archive":
         body = f'{dl_css}{tabs}{ar_html}{refresh_js}'
     elif tab == "players":

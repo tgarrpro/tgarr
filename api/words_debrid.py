@@ -1,5 +1,6 @@
 """Debrid settings; untranslated languages fall back to English."""
 _ZH={
+ 'active':('进行中','進行中'),
  'more files':('再选文件','再選檔案'),
  'Saved':('已保存','已儲存'),
  'Find books and music':('找书和音乐', '找書和音樂'),
