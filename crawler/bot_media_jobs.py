@@ -340,9 +340,13 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                 state=CASE WHEN $3 AND r.download_persistent AND EXISTS(SELECT 1 FROM bot_arr_jobs j
                     WHERE j.request_id=r.id AND j.state='pending') THEN 'pending' ELSE 'skipped' END,updated_at=now(),
                 verification_attempts=verification_attempts+$2::integer,
-                verification_retry_after=CASE WHEN $3 THEN now()+interval '5 minutes' ELSE
+                verification_retry_after=CASE WHEN $4 THEN date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'+interval '1 day 1 minute'
+                  WHEN $3 THEN now()+interval '5 minutes' ELSE
                   now()+make_interval(secs=>LEAST(604800,3600*power(2,LEAST(verification_attempts,7))::integer)) END
-                WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred)
+                WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred,
+                # today's requests to bots are used up: nothing can change before the day turns (UTC),
+                # and trying each waiting link every few minutes only filled the log
+                outcome.startswith('exception_DailyBudgetExhausted'))
             asks=gate(trace)
             if asks:
                 # The bot wants something of the person first (subscribe to a channel, as a rule).
