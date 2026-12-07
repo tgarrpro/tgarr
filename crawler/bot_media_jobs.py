@@ -296,7 +296,8 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
     mid=getattr(message,'id',None) if message else None
     if type(mid) is not int or not 0<mid<2**31: media=None
     if not media and trace:
-        logging.getLogger('tgarr').info('[bot-media-verify] outcome=%s',trace[-1][:60])
+        logging.getLogger('tgarr').info('[bot-media-verify] outcome=%s%s',trace[-1][:60],
+            ' ('+trace[-2][:160]+')' if trace[-1]=='timeout' and len(trace)>1 else '')
     if media:
         file_name=_text(getattr(media,'file_name',None),500)
         file_size=getattr(media,'file_size',None)

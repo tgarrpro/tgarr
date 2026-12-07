@@ -11266,9 +11266,9 @@ async def _usenet_durable_capability():
 def _usenet_index_state(state: str) -> None:
     """What the shared-index reading is doing or waiting for. Each change is written to the log
     once: before, a reading that never started left no trace at all."""
-    if _UN_INDEX.get("state") != state:
+    if _UN_INDEX.get("logged") != state:
         logging.getLogger("tgarr").info("[usenet-index] %s", state)
-    _UN_INDEX["state"] = state
+    _UN_INDEX["state"] = _UN_INDEX["logged"] = state
 
 
 async def _usenet_index_worker():
@@ -11282,7 +11282,9 @@ async def _usenet_index_worker():
             if time.time() - tidied > 3600:            # at start, and every hour: whatever way cards came in
                 tidied = time.time()
                 try:
+                    logu.info("[usenet-index] tidying what is kept")
                     await _usenet_tidy()
+                    logu.info("[usenet-index] tidied in %d s", time.time() - tidied)
                 except Exception as e:
                     logu.warning("[usenet] tidy: %s", e)
             cfg = await _usenet_cfg(fresh=True)
@@ -11302,11 +11304,13 @@ async def _usenet_index_worker():
             async with db_pool.acquire() as conn:
                 queued=await conn.fetchval('SELECT EXISTS(SELECT 1 FROM usenet_report_outbox)')
             if queued or outcome in ('budget','retry','stale'):
+                _usenet_index_state("reports are waiting to be sent (%s)" % (outcome or "queued"))
                 await asyncio.sleep(900)
                 continue
             # A staged chunk must fit even if this installation deliberately
             # sets a very small daily upload allowance.
             if upload_limit//4 < 4096:
+                _usenet_index_state("the daily upload allowance is too small for a report")
                 await asyncio.sleep(21600)
                 continue
             # A registry from before the durable protocol still takes whole-window reports, as it did

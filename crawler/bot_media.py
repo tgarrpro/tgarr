@@ -223,7 +223,7 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
             if on_sent is not None:
                 await on_sent(request_id)
             deadline=time.monotonic()+timeout
-            candidate_id=None; candidate_since=None
+            candidate_id=None; candidate_since=None; said=[]
             while time.monotonic()<deadline:
                 try:
                     messages=await asyncio.wait_for(limited_call('get_chat_history',history,wait=False,user=not background),
@@ -237,6 +237,9 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                     and getattr(getattr(m,'chat',None),'id',None)==bot
                     and getattr(getattr(m,'from_user',None),'id',None)==bot
                     and _media(m) is not None]
+                # what the bot sent instead of a file, to be named if no file comes
+                said=[m for m in messages if getattr(m,'id',0)>request_id
+                    and getattr(getattr(m,'from_user',None),'id',None)==bot and _media(m) is None]
                 if len(matches)>1: mark('multiple_videos'); return None
                 if len(matches)==1:
                     message=matches[0]; reply=_reply_id(message)
@@ -253,6 +256,12 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                 # without increasing the rate of history requests.
                 interval=2 if background else 1
                 await asyncio.sleep(min(interval,max(0,deadline-time.monotonic())))
+            if said:
+                first=min(said,key=lambda m:getattr(m,'id',0))
+                text=' '.join(str(getattr(first,'text',None) or getattr(first,'caption',None) or '').split())[:60]
+                mark('bot_answered_without_file messages=%d buttons=%s text=%s'%(len(said),
+                     'yes' if getattr(first,'reply_markup',None) is not None else 'no',text))
+            else: mark('bot_sent_nothing')
             mark('timeout')
         except Exception as error:
             mark('exception_'+type(error).__name__)
