@@ -18578,13 +18578,16 @@ def _expand_inbound_query(q: str) -> list:
     """Inbound: Sonarr searches 'A Bite of China'. Return all alias variants
     so SQL ILIKE matches Chinese releases too. Always includes the original."""
     variants = {q}
-    ql = " ".join(q.lower().split())
+    # Sonarr and Radarr send a title without its punctuation ("Three Body" for "Three-Body",
+    # "Marvels Agents of SHIELD"): both sides are compared as words only.
+    words = lambda text: " ".join(re.sub(r"[^\w]+", " ", text.lower().replace("'", "").replace("’", "")).split())
+    ql = words(q)
     # The canonical title must BE the query (optionally followed by a year).
     # Substring matching in either direction made short queries ("her", "up",
     # "it") pull in the aliases of every title containing those letters.
     ql_noyear = re.sub(r"\s+(19|20)\d{2}$", "", ql)
     for alias_text, canonical, _s, _k in _series_aliases_cache:
-        cl = " ".join(canonical.lower().split())
+        cl = words(canonical)
         if cl == ql or cl == ql_noyear:
             variants.add(alias_text)
     return list(variants)
