@@ -146,3 +146,15 @@ class TransferGuard(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertTrue(await run_once(Pool(),Client(),limited,1,root=root,transfer_guard=guard,transfer_empty=empty))
         self.assertEqual(calls,['guard','download',('empty',4)])
+
+
+class DownloadId(unittest.TestCase):
+    def test_a_link_grabbed_again_after_a_failure_has_a_new_id(self):
+        import bot_arr
+        guid='851683dc-a59e-4c91-94f3-37aa8375ae88'
+        self.assertEqual(bot_arr.download_id(guid),'tgarr-'+guid)          # as before, for the first grab
+        self.assertEqual(bot_arr.download_id(guid,2),'tgarr-'+guid+'-r2')
+        self.assertEqual(bot_arr.parse_download_id('tgarr-'+guid),(guid,0))
+        self.assertEqual(bot_arr.parse_download_id('tgarr-'+guid+'-r2'),(guid,2))
+        for bad in ('tgarr-'+guid+'-r0','tgarr-'+guid+'-r','tgarr-'+guid+'x','sab-'+guid,None,''):
+            self.assertIsNone(bot_arr.parse_download_id(bad))

@@ -19263,7 +19263,7 @@ async def _sab_queue():
                FROM downloads d JOIN releases r ON r.id = d.release_id
                WHERE d.status IN ('pending','downloading')
                ORDER BY d.requested_at""")
-        bot_jobs = await conn.fetch('''SELECT j.state,j.category,j.release_guid,j.bytes_done,r.source_title,r.file_size,
+        bot_jobs = await conn.fetch('''SELECT j.state,j.category,j.release_guid,j.attempt,j.bytes_done,r.source_title,r.file_size,
                 r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
             FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
             WHERE j.account_id=$1 AND j.state IN ('pending','downloading') ORDER BY j.requested_at''',_me_id() or 0)
@@ -19304,7 +19304,7 @@ async def _sab_queue():
         size=r['file_size'] or 0; done=r['bytes_done'] or 0; left=max(0,size-done)
         offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
             'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
-        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'filename':offered,
+        slots.append({'nzo_id':bot_arr.download_id(r['release_guid'],r['attempt']),'filename':offered,
             'cat':r['category'] or 'tv','status':'Downloading' if r['state']=='downloading' else 'Queued',
             'mb':f'{size/1048576:.1f}','mbleft':f'{left/1048576:.1f}',
             'percentage':str(int(done*100/size) if size else 0),'size':f'{size/1048576:.1f} MB',
@@ -19355,7 +19355,7 @@ async def _sab_history():
                -- were never imported.
                ORDER BY h.finished_at DESC NULLS LAST, h.id DESC
                LIMIT 200""")
-        bot_jobs=await conn.fetch('''SELECT j.request_id,j.state,j.output_path,j.finished_at,j.release_guid,j.category,
+        bot_jobs=await conn.fetch('''SELECT j.request_id,j.state,j.output_path,j.finished_at,j.release_guid,j.attempt,j.category,
             r.source_title,r.file_size,r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
             FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
             WHERE j.account_id=$1 AND j.state IN ('completed','failed') AND NOT j.hidden
@@ -19387,7 +19387,7 @@ async def _sab_history():
         size=r['file_size'] or 0
         offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
             'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
-        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'name':offered,
+        slots.append({'nzo_id':bot_arr.download_id(r['release_guid'],r['attempt']),'name':offered,
             'category':r['category'] or 'tv','storage':os.path.dirname(r['output_path']) if r['output_path'] else '/downloads/tgarr',
             'status':'Completed' if r['state']=='completed' else 'Failed','size':f'{size/1048576:.1f} MB',
             'bytes':size,'completed':int(r['finished_at'].timestamp()) if r['finished_at'] else 0,
@@ -19415,7 +19415,10 @@ async def _sab_addurl(url: str, nzbname: Optional[str], cat: Optional[str]):
         async with db_pool.acquire() as conn:
             queued=await bot_arr.enqueue(conn,_me_id(),bot['id'],guid,sab_cat,
                                          allow_unresolved=bool(bot.get('candidate',False)))
-        if queued: return {"status": True, "nzo_ids": [f"tgarr-{guid}"]}
+        if queued:
+            async with db_pool.acquire() as conn:
+                attempt=await conn.fetchval('SELECT attempt FROM bot_arr_jobs WHERE request_id=$1',bot['id'])
+            return {"status": True, "nzo_ids": [bot_arr.download_id(guid,attempt or 0)]}
     async with db_pool.acquire() as conn:
         rel = await conn.fetchrow("SELECT id FROM releases WHERE guid = $1", guid) or await _archive_release(conn, guid)
         if not rel:
@@ -19439,31 +19442,38 @@ async def _sab_addurl(url: str, nzbname: Optional[str], cat: Optional[str]):
 
 async def _sab_history_delete(nzo_id: str):
     """Sonarr/Radarr clearing an item from the history: it is no longer listed. The file and the download row stay."""
-    if not nzo_id.startswith("tgarr-") or not _GUID_RX.fullmatch(nzo_id[6:]):
+    known = bot_arr.parse_download_id(nzo_id)
+    if not known or not _GUID_RX.fullmatch(known[0]):
         return {"status": False, "error": "bad nzo_id"}
+    guid, attempt = known
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE downloads SET sab_hidden = TRUE
-               WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
-                 AND status IN ('completed','failed')""", nzo_id[6:])
+        if not attempt:
+            await conn.execute(
+                """UPDATE downloads SET sab_hidden = TRUE
+                   WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
+                     AND status IN ('completed','failed')""", guid)
+        # only the grab this id names: Sonarr clears a failed grab after the link was grabbed again,
+        # and that must not hide the new one
         await conn.execute('''UPDATE bot_arr_jobs SET hidden=true WHERE release_guid=$1 AND account_id=$2
-                              AND state IN ('completed','failed')''',nzo_id[6:],_me_id() or 0)
+                              AND attempt=$3 AND state IN ('completed','failed')''',guid,_me_id() or 0,attempt)
     return {"status": True}
 
 
 async def _sab_delete(nzo_id: str):
-    if not nzo_id.startswith("tgarr-") or not _GUID_RX.fullmatch(nzo_id[6:]):
+    known = bot_arr.parse_download_id(nzo_id)
+    if not known or not _GUID_RX.fullmatch(known[0]):
         return {"status": False, "error": "bad nzo_id"}
-    guid = nzo_id[6:]
+    guid, attempt = known
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE downloads SET status='cancelled'
-               WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
-                 AND status IN ('pending','downloading')""", guid)
+        if not attempt:
+            await conn.execute(
+                """UPDATE downloads SET status='cancelled'
+                   WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
+                     AND status IN ('pending','downloading')""", guid)
         async with conn.transaction():
             request_id=await conn.fetchval('''UPDATE bot_arr_jobs SET state='cancelled',finished_at=now()
-                WHERE release_guid=$1 AND account_id=$2 AND state IN ('pending','downloading') RETURNING request_id''',
-                guid,_me_id() or 0)
+                WHERE release_guid=$1 AND account_id=$2 AND attempt=$3 AND state IN ('pending','downloading') RETURNING request_id''',
+                guid,_me_id() or 0,attempt)
             if request_id:
                 await conn.execute('''UPDATE bot_media_requests SET download_persistent=false,download_state='skipped'
                     WHERE id=$1 AND account_id=$2''',request_id,_me_id() or 0)
