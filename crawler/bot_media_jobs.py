@@ -437,13 +437,21 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
 
 async def worker(pool,client,limited_call,account,log):
     async with pool.acquire() as conn:
+        import bot_probe
+        await conn.execute(bot_probe.SCHEMA)
         # Older versions may have queued automatic per-link validations.
         # Preserve those candidates but do not continue consuming bot starts.
         await conn.execute("UPDATE bot_media_requests SET state='skipped',updated_at=now() WHERE account_id=$1 AND auto_index AND state IN ('pending','running')",account)
         await conn.execute("UPDATE bot_media_requests SET state='pending',updated_at=now() WHERE account_id=$1 AND state='running'",account)
     while True:
         try:
-            if not await run_once(pool,client,limited_call,account): await asyncio.sleep(2)
+            if not await run_once(pool,client,limited_call,account):
+                try:
+                    import bot_probe
+                    await bot_probe.probe_once(pool,client,limited_call,account,log)
+                except Exception as e:
+                    log.info('[bot-probe] deferred: %s',type(e).__name__)
+                await asyncio.sleep(2)
         except Exception as e:
             log.info('[bot-media] request deferred: %s',str(e)[:160])
             await asyncio.sleep(30)
