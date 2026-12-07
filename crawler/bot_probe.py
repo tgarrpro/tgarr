@@ -2,7 +2,7 @@
 
 Resource bots each work their own way: some answer a link from a channel with a file, some are
 searched inside their chat, some show a menu. A bot the account follows but for which no link is
-known is sent "/start" once, and the form of its answer is kept on this machine: its text, the
+known, and which the account began to talk to within the last day, is sent "/start" once, and the form of its answer is kept on this machine: its text, the
 labels of its buttons and where they lead. That says how the bot works before anything is built
 for it. Nothing here is indexed: tgarr indexes Telegram files only.
 """
@@ -58,6 +58,13 @@ async def probe_once(pool, client, limited_call, account, log=None):
         bot = await conn.fetchval('''SELECT b.bot_id FROM bot_index_subscriptions s
             JOIN bot_index_bots b ON b.bot_id=s.bot_id AND b.verified AND b.health='live'
             WHERE s.account_id=$1
+              -- Only a bot the account began to talk to within the last day: that is someone
+              -- wanting to use it now. Bots that were there before (BotFather, a company's own
+              -- bot) are never written to; nor is anything on a new installation, where every
+              -- bot looks new and they cannot be told apart.
+              AND s.subscribed_at>now()-interval '24 hours' AND lower(b.username)<>'botfather'
+              AND EXISTS(SELECT 1 FROM bot_index_subscriptions old WHERE old.account_id=s.account_id
+                         AND old.subscribed_at<now()-interval '24 hours')
               AND NOT EXISTS(SELECT 1 FROM bot_first_contact f WHERE f.account_id=s.account_id AND f.bot_id=s.bot_id)
               AND NOT EXISTS(SELECT 1 FROM bot_index_origins o WHERE o.bot_id=s.bot_id)
               AND NOT EXISTS(SELECT 1 FROM bot_media_requests r WHERE r.account_id=s.account_id AND r.bot_id=s.bot_id)
