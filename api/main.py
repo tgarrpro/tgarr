@@ -18645,7 +18645,8 @@ async def newznab_api(
         groups=[]
         for variant in _expand_inbound_query(q):
             words=[]
-            for word in variant.split():
+            # Radarr asks for "name year"; a bot's link is named without the year
+            for word in (bot_link_title.without_year(variant) if t=='movie' else variant).split():
                 params.append(f'%{word}%'); n=len(params)
                 words.append(f'(br.source_title ILIKE ${n} OR br.file_name ILIKE ${n})')
             if words: groups.append('('+' AND '.join(words)+')')
