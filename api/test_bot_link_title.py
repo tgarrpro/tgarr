@@ -1,0 +1,38 @@
+import unittest
+from pathlib import Path
+import bot_link_title as t
+
+
+class Tests(unittest.TestCase):
+ def test_episodes_as_bots_name_them(self):
+  cases={'三体 13':('三体',1,13),'三体 电视剧17':('三体',1,17),'三国演义 7 电视剧':('三国演义',1,7),
+         '三国演义 46 动漫':('三国演义',1,46),'新人歌手曹政奭 第6集':('新人歌手曹政奭',1,6),
+         '一路向暖第1季 8':('一路向暖',1,8),'海豹突击队 第二季 第1集':('海豹突击队',2,1),
+         '功夫熊猫：命运之爪 第一季 1':('功夫熊猫：命运之爪',1,1),'某剧 第十二季 3':('某剧',12,3),
+         'Some Show S02E05':('Some Show',2,5),'Example.Show.S01E02.1080p':('Example.Show',1,2)}
+  for title,(series,season,episode) in cases.items():
+   self.assertEqual(t.parse(title),{'series':series,'season':season,'episode':episode},title)
+
+ def test_what_is_not_one_episode(self):
+  for title in ('东北往事之大时代 第1-4集','打更人怪谈','流浪地球 2019','《茜茜皇后 4 上》 其他剧 其它','7 12','三体 0',None,'x'*400):
+   self.assertIsNone(t.parse(title),title)
+
+ def test_films(self):
+  self.assertEqual(t.film('打更人怪谈'),'打更人怪谈')
+  self.assertEqual(t.film('流浪地球 2019'),'流浪地球')
+  self.assertEqual(t.film('《祖宗十九代》 喜剧 奇幻'),'祖宗十九代')
+  self.assertEqual(t.film('乐高大电影'),'乐高大电影')
+  for title in ('三体 13','《潇洒先生》 国产剧','《某某》 电视剧','东北往事之大时代 第1-4集','某剧 第二季',None):
+   self.assertIsNone(t.film(title),title)
+
+ def test_names_are_compared_without_spaces_and_marks(self):
+  self.assertEqual(t.key('功夫熊猫：命运之爪'),t.key('功夫熊猫 命运之爪'))
+  self.assertEqual(t.without_year('The Wandering Earth (2019)'),'The Wandering Earth')
+
+ def test_the_crawler_has_the_same_file(self):
+  here=Path(__file__).resolve().parent
+  other=here.parent/'crawler'/'bot_link_title.py'
+  if other.exists(): self.assertEqual(other.read_bytes(),(here/'bot_link_title.py').read_bytes())
+
+
+if __name__=='__main__': unittest.main()

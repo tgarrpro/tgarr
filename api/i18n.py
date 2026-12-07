@@ -43,7 +43,6 @@ T = {
     "searching resource bots": ("搜索资源机器人", "搜尋資源機器人"),
     "turning bot result pages": ("翻阅机器人结果", "翻閱機器人結果"),
     "checking bot files": ("验证机器人文件", "驗證機器人檔案"),
-    "{n} indexed links": ('{n} 条已索引链接','{n} 條已索引連結','{n} enlaces indexados','{n} liens indexés','{n} indizierte Links','{n} links indexados','{n} ссылок в индексе','{n} 件の索引済みリンク','색인된 링크 {n}개','{n} קישורים באינדקס','{n} روابط مفهرسة'),
     "Bots": ('机器人', '機器人', 'Bots', 'Robots', 'Bots', 'Bots', 'Боты', 'ボット', '봇', 'בוטים', 'الروبوتات'),
     "Bot indexing": ('机器人索引', '機器人索引', 'Indexación de bots', 'Indexation des robots', 'Bot-Indizierung', 'Indexação de bots', 'Индексация ботов', 'ボットの索引', '봇 색인', 'אינדוקס בוטים', 'فهرسة الروبوتات'),
     "Indexed links": ('已索引链接', '已索引連結', 'Enlaces indexados', 'Liens indexés', 'Indizierte Links', 'Links indexados', 'Индексированные ссылки', '索引済みリンク', '색인된 링크', 'קישורים שאונדקסו', 'روابط مفهرسة'),

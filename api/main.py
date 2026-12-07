@@ -592,6 +592,7 @@ app.middleware("http")(_request_guard)   # defined above, next to its helpers
 import bot_catalog
 import bot_release_catalog
 import bot_candidate_catalog
+import bot_link_title
 import bot_arr
 bot_catalog.mount(app, lambda: db_pool, _me_id, lambda: _is_nsfw_enabled(), ADULT_TITLE_RX)
 import debrid_admin
@@ -10170,15 +10171,15 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
         f'{html.escape(r["title"])}</div><div class="ls-sub">'
         + (f'<a href="https://t.me/{html.escape(r["username"], quote=True)}" target="_blank" rel="noopener">'
            f'@{html.escape(r["username"])}</a>' if r['username'] else '')
-        + (f'<span>{_t("{n} indexed links",n=format(r["links"],","))}</span>' if r['links'] else '')
         + '</div></div>'
-        + f'<div class="ls-num"><b>{_fmt_count(r["films"]) if r["films"] else "–"}</b></div>'
+        # what the bot can give is its links; a file counts as fetched once the bot has been asked for it
+        + f'<div class="ls-num"><b>{_fmt_count(r["links"]) if r["links"] else "–"}</b></div>'
         + f'<div class="ls-num"><b>{_fmt_count(r["files"]) if r["files"] else "–"}</b></div>'
         + '<div class="ls-num"><b>–</b></div>'
         + f'<div class="ls-num lp"><b style="font-size:13px;font-weight:500">{_ago(r["last_post"]) or "–"}</b></div>'
         + '<div class="ls-act"></div></div>' for r in owned_bots)
-    bot_head=_ls_head(((None,'Bots','ls-main','asc'),(None,'Films','ls-num','desc'),
-                       (None,'Files','ls-num','desc'),(None,'Members','ls-num','desc'),
+    bot_head=_ls_head(((None,'Bots','ls-main','asc'),(None,'Links','ls-num','desc'),
+                       (None,'Fetched','ls-num','desc'),(None,'Members','ls-num','desc'),
                        (None,'Latest post','ls-num lp','desc'),(None,'','ls-act','')),'','',lambda *_:'')
     owned_bot_listing = (f'<h2 class="section">{_t("Bots")} <span class="count">{len(owned_bots):,}</span></h2>'
                          f'<div class="ls">{bot_head}{bot_rows_html}</div>')
@@ -18736,13 +18737,24 @@ def _bot_offered_title(r):
     # parser. Preserve configured aliases, otherwise supply a standard episode
     # name only when the verified metadata agrees with the source title.
     raw=r['name'] or ''
-    match=re.fullmatch(r'(.+?)\s+(\d{1,3})\s+电视剧\s*',raw)
-    if (offered==raw and r['category']=='tv' and match and type(r['season']) is int
-            and type(r['episode']) is int and r['season']>0 and r['episode']>0
-            and int(match.group(2))==r['episode']):
-        series=re.sub(r'\s+','.',match.group(1).strip())
-        offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"
+    if offered!=raw: return offered
+    if r['category']=='tv':
+        named=bot_link_title.parse(raw)
+        if (named and type(r['season']) is int and type(r['episode']) is int and r['season']>0 and r['episode']>0
+                and named['episode']==r['episode']):
+            series=re.sub(r'\s+','.',named['series'])
+            offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"
+    elif r['category']=='movie':
+        name=bot_link_title.film(raw)
+        try: year=r['movie_year']
+        except (KeyError,IndexError): year=None
+        if name: offered=re.sub(r'\s+','.',name)+(f'.{int(year)}' if type(year) is int and 1900<=year<=2100 else '')
     return offered
+
+
+def _bot_candidates_on():
+    """Links the bots have not been asked for yet are offered to Sonarr and Radarr unless this is turned off."""
+    return os.getenv('TGARR_BOT_ARR_CANDIDATES','1').strip().lower() not in ('0','false','no','off')
 
 
 def _bot_item_xml(r,base_url,apikey):
@@ -18909,27 +18921,31 @@ async def newznab_api(
                "WHERE bx.bot_id=br.bot_id AND bx.start_payload=br.start_payload AND bx.health<>'dead' "
                "AND bo.chat_id=br.verified_chat_id AND bo.sender_id=br.verified_sender_id "
                "AND bo.message_id=br.verified_message_id AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + "))")
-    candidate_enabled=os.getenv('TGARR_BOT_ARR_CANDIDATES','').lower() in ('1','true','yes')
-    if candidate_enabled and q and t=='tvsearch' and _me_id():
-        for variant in _expand_inbound_query(q)[:3]:
+    candidate_enabled=_bot_candidates_on() and bool(q) and t in ('tvsearch','movie')
+    if candidate_enabled and _me_id():
+        # names in the bots' own language first: that is how their links are named
+        names=sorted(_expand_inbound_query(q),key=lambda value:(not re.search(r'[\u3400-\u9fff]',value),len(value)))
+        for variant in names[:4]:
             try:
-                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,
-                    'any' if _nz_nsfw else 'sfw',re.compile(ADULT_TITLE_RX,re.I),CSAM_RX),timeout=2)
+                _aud=('any' if _nz_nsfw else 'sfw',re.compile(ADULT_TITLE_RX,re.I),CSAM_RX)
+                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,*_aud) if t=='tvsearch'
+                                       else bot_candidate_catalog.stage_movie(db_pool,_me_id(),variant,*_aud),timeout=3)
             except Exception as error:
                 log.info('[bot-candidate-search] local preparation deferred: %s',type(error).__name__)
-    candidate_bot=("(br.state IN ('skipped','pending','running') AND br.file_unique_id IS NULL AND br.release_category='tv' "
-        "AND br.release_season>0 AND br.release_episode>0 AND (" + bot_direct_local.candidate_sql('br',False) + " OR "
+    candidate_bot=("(br.state IN ('skipped','pending','running') AND br.file_unique_id IS NULL AND ((br.release_category='tv' "
+        "AND br.release_season>0 AND br.release_episode>0) OR br.release_category='movie') AND (" + bot_direct_local.candidate_sql('br',False) + " OR "
         + bot_direct_local.mirror_candidate_sql('br') + " OR ("
         + bot_direct_local.public_candidate_sql('br') + " AND EXISTS(SELECT 1 FROM bot_index_resources cx WHERE cx.bot_id=br.bot_id "
         "AND cx.start_payload=br.start_payload AND cx.title=br.source_title AND cx.health<>'dead'))))")
     bot_where=["br.release_guid IS NOT NULL", "bb.verified", "bb.health='live'",
-               '('+verified_bot+(' OR '+candidate_bot if candidate_enabled and q and t=='tvsearch' else '')+')']
+               '('+verified_bot+(' OR '+candidate_bot if candidate_enabled else '')+')']
     params.append(_me_id() or 0); bot_where.append(f'br.account_id=${len(params)}')
     if q:
         groups=[]
         for variant in _expand_inbound_query(q):
             words=[]
-            for word in variant.split():
+            # Radarr asks for "name year"; a bot's link is named without the year
+            for word in (bot_link_title.without_year(variant) if t=='movie' else variant).split():
                 params.append(f'%{word}%'); n=len(params)
                 words.append(f'(br.source_title ILIKE ${n} OR br.file_name ILIKE ${n})')
             if words: groups.append('('+' AND '.join(words)+')')
@@ -19011,7 +19027,7 @@ async def _bot_lookup(guid,adult):
     rows=await bot_release_catalog.list_verified(db_pool,_me_id(),guid=guid,audience='any' if adult else 'sfw',
                                                   adult_regex=ADULT_TITLE_RX,blocked_regex=CSAM_RX,limit=1)
     if rows: return rows[0]
-    if os.getenv('TGARR_BOT_ARR_CANDIDATES','').lower() in ('1','true','yes'):
+    if _bot_candidates_on():
         return await bot_candidate_catalog.lookup(db_pool,_me_id(),guid,'any' if adult else 'sfw',
             re.compile(ADULT_TITLE_RX,re.I),CSAM_RX)
     return None

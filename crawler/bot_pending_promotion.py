@@ -43,12 +43,22 @@ async def promote(conn, limit=BATCH):
     return len(rows)
 
 
+KEEP = '90 days'
+
+
 async def worker(pool, log):
     await asyncio.sleep(random.uniform(30, 90))
     while True:
         try:
             async with pool.acquire() as conn:
                 n = await promote(conn)
+                if n != BATCH:
+                    # A link to a bot this account does not have waits for that bot to become known.
+                    # It does not wait for ever: nothing else ever took these rows away.
+                    await conn.execute(f"DELETE FROM bot_index_pending_links WHERE promoted_at IS NULL "
+                                       f"AND central_reported_at IS NULL AND observed_at<now()-interval '{KEEP}'")
+                    await conn.execute(f"DELETE FROM bot_bootstrap_hints WHERE central_reported_at IS NULL "
+                                       f"AND observed_at<now()-interval '{KEEP}'")
             await asyncio.sleep(1 if n == BATCH else 300)
         except Exception as e:
             log.warning('[bot-index] pending promotion deferred: %s', str(e)[:160])
