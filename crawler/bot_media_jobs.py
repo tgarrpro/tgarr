@@ -1,5 +1,6 @@
 """Private, account-scoped on-demand bot media requests."""
 import asyncio
+import os
 import re
 import uuid
 import logging
@@ -291,6 +292,7 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
         args={'expected_title':row['source_title']}
         if resolve is bot_media.resolve:
             args['trace']=trace.append
+            args['auto_subscribe']=os.environ.get('TGARR_BOT_AUTO_SUBSCRIBE','1')!='0'
             args['background']=row['auto_index']
             if row['auto_index']:
                 args['timeout']=30
@@ -327,7 +329,11 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
             # evidence that the bot failed. Keep the candidate for retry, but
             # do not let local deferrals poison this bot's failure counter.
             outcome=trace[-1] if trace else ''
+            # the bot asked to subscribe first and tgarr has just done so: the link is asked for again shortly
+            if outcome.startswith('subscribed '):
+                logging.getLogger('tgarr').info('[bot-media] the bot asked to subscribe first; %s, the link is asked for again in 5 minutes',outcome)
             deferred=(outcome in ('recent_outgoing','missing_outgoing_date','intervening_outgoing','awaiting_reply') or
+                      outcome.startswith('subscribed ') or
                       outcome.startswith('exception_DailyBudgetExhausted') or
                       outcome.startswith('exception_FloodWait'))
             await conn.execute('''UPDATE bot_media_requests r SET

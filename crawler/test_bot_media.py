@@ -188,4 +188,34 @@ class Media(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.1,expected_title='Series 第60集'))
 
 
+class Gate(unittest.IsolatedAsyncioTestCase):
+    def answer(self,urls,text='⚠️观看影片，请先订阅频道'):
+        buttons=[[SimpleNamespace(url=u)] for u in urls]
+        return SimpleNamespace(id=101,chat=SimpleNamespace(id=42),from_user=SimpleNamespace(id=42),reply_to_message_id=None,
+            video=None,document=None,text=text,reply_markup=SimpleNamespace(inline_keyboard=buttons))
+
+    def test_channels_named_on_the_buttons(self):
+        got=bot_media.gate_channels(self.answer(['https://t.me/somechannel','https://t.me/+AbCdEfGhIjKl','https://t.me/otherbot',
+            'https://example.com/x','https://t.me/somechannel']))
+        self.assertEqual(got,['somechannel','https://t.me/+AbCdEfGhIjKl'])
+        self.assertEqual(bot_media.gate_channels(self.answer(['https://t.me/somechannel'],text='searching')),[])
+
+    async def test_subscribes_and_asks_again_later(self):
+        client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]
+        async def join(name): client.joined.append(name)
+        client.join_chat=join
+        names=[]
+        async def limited(name,call,**kw): names.append(name); return await call()
+        trace=[]
+        got=await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,trace=trace.append,auto_subscribe=True)
+        self.assertIsNone(got); self.assertEqual(client.joined,['somechannel'])
+        self.assertIn('join_chat',names); self.assertEqual(trace[-1],'subscribed channels=1')
+        # switched off, or a background check: nothing is joined, and the answer is only named
+        for extra in ({'auto_subscribe':False},{'auto_subscribe':True,'background':True}):
+            client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]; client.join_chat=join
+            trace=[]
+            await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,trace=trace.append,**extra)
+            self.assertEqual(client.joined,[]); self.assertEqual(trace[-1],'timeout')
+
+
 if __name__=='__main__': unittest.main()

@@ -18,6 +18,30 @@ _NUMBER_FILE=re.compile(r'^\s*0*(\d{1,4})\s*(?:\.[a-z0-9]{2,6})?\s*$',re.I)
 _SEASON=re.compile(r'(?:第\s*(\d{1,3})\s*季|s(\d{1,3})[ ._-]*e\d{1,4})',re.I)
 _BARE_TV=re.compile(r'^(?P<title>.+?)\s+(?P<episode>\d{1,3})\s+电视剧\s*$',re.I)
 QUIET_SECONDS=30
+# A bot that answers "subscribe to this channel first" names the channel on its buttons. tgarr
+# joins what the buttons name, a few at most, and asks again later. TGARR_BOT_AUTO_SUBSCRIBE=0
+# turns this off; the daily limit on joining is the crawler's own.
+GATE=re.compile('订阅|訂閱|关注|關注|加入|subscribe|join',re.I)
+GATE_JOINS=3
+_CHANNEL=re.compile(r'https?://(?:t|telegram)\.me/(\+[A-Za-z0-9_-]{10,40}|joinchat/[A-Za-z0-9_-]{10,40}|[A-Za-z][A-Za-z0-9_]{3,31})/?(?:\?.*)?$')
+
+
+def gate_channels(message):
+    """The channels a "subscribe first" answer points to: usernames, or whole invite links."""
+    text=str(getattr(message,'text',None) or getattr(message,'caption',None) or '')
+    if not GATE.search(text): return []
+    found=[]
+    for row in getattr(getattr(message,'reply_markup',None),'inline_keyboard',None) or []:
+        for button in row or []:
+            match=_CHANNEL.match(str(getattr(button,'url',None) or ''))
+            if not match: continue
+            name=match.group(1)
+            if name.startswith(('+','joinchat/')): target='https://t.me/'+name
+            elif name.lower().endswith('bot'): continue            # another bot, not a channel
+            else: target=name
+            if target not in found: found.append(target)
+    return found[:GATE_JOINS]
+
 SETTLE_SECONDS=2
 BACKGROUND_IDENTITY_TTL=15*60
 _identity_cache={}
@@ -135,7 +159,7 @@ async def _start_link(client,bot,start):
 
 
 async def resolve(client,limited_call,account,bot,username,start,timeout=12,expected_title=None,trace=None,background=False,
-                  prior_request_id=None,on_sent=None):
+                  prior_request_id=None,on_sent=None,auto_subscribe=False):
     """Resolve one bot reply; unthreaded correlation remains an inference."""
     if (type(account) is not int or not 0<account<2**63 or type(bot) is not int or not 0<bot<2**63
             or not isinstance(username,str) or not _NAME.fullmatch(username)
@@ -261,6 +285,19 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                 text=' '.join(str(getattr(first,'text',None) or getattr(first,'caption',None) or '').split())[:60]
                 mark('bot_answered_without_file messages=%d buttons=%s text=%s'%(len(said),
                      'yes' if getattr(first,'reply_markup',None) is not None else 'no',text))
+                wanted=[] if background or not auto_subscribe else [c for m in said for c in gate_channels(m)][:GATE_JOINS]
+                joined=0
+                for channel in wanted:
+                    try:
+                        await asyncio.wait_for(limited_call('join_chat',lambda channel=channel:client.join_chat(channel),
+                                                            wait=False,user=True),timeout=20)
+                        joined+=1
+                    except Exception as error:
+                        if 'ALREADY' in str(error).upper(): joined+=1; continue
+                        mark('join_failed_'+type(error).__name__); break
+                if wanted and joined==len(wanted):
+                    mark('subscribed channels=%d'%joined)
+                    return None
             else: mark('bot_sent_nothing')
             mark('timeout')
         except Exception as error:
