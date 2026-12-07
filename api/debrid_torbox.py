@@ -137,7 +137,9 @@ class TorBox:
         progress=row.get('progress')                     # 0..1 of TorBox's own download
         progress=round(progress*100,3) if type(progress) in (int,float) and 0<=progress<=1 else None
         return {'id':ident,'hash':expected_hash,'status':'downloaded' if finished else 'downloading',
-                'filename':row.get('name'),'files':files,'links':links,'progress':progress}
+                'filename':row.get('name'),'files':files,'links':links,'progress':progress,
+                # what TorBox says the whole download weighs, and whether it calls it stalled
+                'size':row.get('size'),'stalled':str(row.get('download_state') or '').lower().startswith('stalled')}
 
     async def remove(self,torrent_id):
         """Take the torrent off the account, giving its download slot back."""

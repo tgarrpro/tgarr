@@ -49,7 +49,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
  async def test_remove_and_progress(self):
   h='a'*40; requests=[]
   replies=[{'success':True,'data':None},{'success':False,'error':'ITEM_NOT_FOUND','data':None},{'success':False,'error':'DATABASE_ERROR','data':None},
-           {'success':True,'data':{'id':5,'hash':h,'name':'x','download_finished':False,'download_present':False,'progress':0.4786}}]
+           {'success':True,'data':{'id':5,'hash':h,'name':'x','download_finished':False,'download_present':False,'progress':0.4786,
+                                   'size':2000,'download_state':'stalled (no seeds)'}}]
   def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
   client=tb.TorBox('token-secret',opener)
   await client.remove('5')
@@ -58,7 +59,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   await client.remove('5')                                # already gone is gone
   with self.assertRaises(ProviderError): await client.remove('5')
   info=await client.info('5',h)
-  self.assertEqual(debrid_manifest.parse_info(info,'5',h)['progress'],47.86)
+  got=debrid_manifest.parse_info(info,'5',h)
+  self.assertEqual((got['progress'],got['size'],got['stalled']),(47.86,2000,True))
 
  async def test_queue_list_and_stated_limits(self):
   h='a'*40; requests=[]

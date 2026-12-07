@@ -69,4 +69,9 @@ def parse_info(value,provider_id,info_hash):
     # how far the provider itself has got, in percent, where it says so
     progress=value.get('progress')
     progress=float(progress) if type(progress) in (int,float) and 0<=progress<=100 else None
-    return {'status':value['status'],'files':result,'links':links,'name':name,'progress':progress}
+    # how large the provider says the whole download is, and whether it calls it stalled
+    size=value.get('size')
+    if type(size) is not int: size=value.get('bytes')
+    size=size if type(size) is int and 0<size<2**63 else None
+    return {'status':value['status'],'files':result,'links':links,'name':name,'progress':progress,
+            'size':size,'stalled':value.get('stalled') is True}
