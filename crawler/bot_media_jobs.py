@@ -352,6 +352,9 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                 logging.getLogger('tgarr').info('[bot-media] the bot asked to subscribe first; %s, the link is asked for again in 5 minutes',outcome)
             deferred=(outcome in ('recent_outgoing','missing_outgoing_date','intervening_outgoing','awaiting_reply') or
                       outcome.startswith('subscribed ') or
+                      # one request a minute goes to bots: a link whose turn has not come waited past
+                      # its five seconds here. That is this machine's own pace, not the bot failing.
+                      outcome.startswith('exception_TimeoutError') or
                       outcome.startswith('exception_DailyBudgetExhausted') or
                       outcome.startswith('exception_FloodWait'))
             await conn.execute('''UPDATE bot_media_requests r SET
