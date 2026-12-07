@@ -11,7 +11,7 @@ _ZH={
  'That result could not be taken.':('这条结果没能取到。', '這筆結果沒能取得。'),
  'No Debrid account is turned on.':('还没有启用任何 Debrid 账户。', '尚未啟用任何 Debrid 帳戶。'),
  'The feed addresses are not valid.':('订阅地址不正确。', '訂閱位址不正確。'),
- 'feeds did not answer':('个索引源没有应答', '個索引來源沒有回應'),
+ 'sites answered':('个站已应答','個站已回應'),
  'Your own Jackett or Prowlarr':('你自己的 Jackett 或 Prowlarr', '你自己的 Jackett 或 Prowlarr'),
  'tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.':('tgarr 不认识任何种子站，也不保存索引。它只向你自己运行的 Jackett 或 Prowlarr 查询，而且只查书和音乐。', 'tgarr 不認識任何種子站，也不保存索引。它只向你自己執行的 Jackett 或 Prowlarr 查詢，而且只查書和音樂。'),
  'Torznab feed addresses, one per line':('Torznab 订阅地址，每行一个', 'Torznab 訂閱位址，每行一個'),

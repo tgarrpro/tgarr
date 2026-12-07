@@ -7117,33 +7117,20 @@ async def debrid_find_page(kind: str = "books", q: str = "", note: str = ""):
     async with db_pool.acquire() as conn:
         feeds, key = await _debrid_find_config(conn)
     esc = lambda v: html.escape(v, quote=True)
-    results, failed, problem = [], 0, ""
     q = " ".join(q.split())[:200]
-    if q and feeds:
-        try:
-            results, failed = await asyncio.wait_for(debrid_find.search(feeds, key, kind, q), timeout=60)
-        except (ValueError, asyncio.TimeoutError):
-            problem = _t("The search could not be run.")
     options = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>{_t(label)}</option>' for k, label in kinds)
-    rows = "".join(
-        f'<div class="dbf-row"><span class="dbf-name">{html.escape(r["title"])}'
-        f'<span class="muted"> &middot; {html.escape(r["indexer"])}</span></span>'
-        f'<span class="dbf-size">{_fmt_size(r["size"]) if r["size"] else ""}'
-        f'{" &middot; " + str(r["seeders"]) + " " + _t("sharing") if r["seeders"] is not None else ""}</span>'
-        f'<form method="post" action="/api/debrid/find/get"><input type="hidden" name="token" value="{esc(r["token"])}">'
-        f'<button class="btn" type="submit">{_t("Get")}</button></form></div>' for r in results)
-    if q and feeds and not results and not problem:
-        rows = f'<div class="empty-state"><div>{_t("nothing here yet")}</div></div>'
+    # the sites are asked one by one by the page, and each one's results are shown as it answers
+    rows = ("" if not (len(q) >= 2 and feeds) else
+            f'<p id="dbf-state" class="muted" data-kind="{esc(kind)}" data-q="{esc(q)}" data-get="{esc(_t("Get"))}" '
+            f'data-sharing="{esc(_t("sharing"))}" data-answered="{esc(_t("sites answered"))}" '
+            f'data-none="{esc(_t("nothing here yet"))}" data-failed="{esc(_t("The search could not be run."))}">&hellip;</p>'
+            '<div id="dbf-found"></div>')
     notes = {"added": _t("Added. A large pack waits under Debrid until its files are chosen."),
              "gone": _t("That result is no longer listed. Search again."),
              "failed": _t("That result could not be taken."),
              "noprovider": _t("No Debrid account is turned on."),
              "saved": _t("Saved"), "invalid": _t("The feed addresses are not valid.")}
     banner = f'<p class="pill accent">{notes[note]}</p>' if note in notes else ""
-    if problem:
-        banner += f'<p class="pill bad">{problem}</p>'
-    if failed:
-        banner += f'<p class="muted">{failed} {_t("feeds did not answer")}</p>'
     setup = (f'<details class="dbf-box"{"" if feeds else " open"}><summary>{_t("Your own Jackett or Prowlarr")}</summary>'
              f'<p class="muted">{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>'
              f'<form method="post" action="/api/debrid/find/settings" style="display:grid;gap:14px;max-width:720px">'
@@ -7162,8 +7149,57 @@ async def debrid_find_page(kind: str = "books", q: str = "", note: str = ""):
             '.dbf-size{white-space:nowrap;opacity:.7}.dbf-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 0}'
             '.dbf-field{box-sizing:border-box;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}textarea.dbf-field{height:auto;width:100%;line-height:1.45;resize:vertical}.dbf-field:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.dbf-box{margin-top:28px;padding:16px 18px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}.dbf-box summary{cursor:pointer;font-weight:600}.dbf-box label{display:flex;flex-direction:column;gap:6px;color:var(--muted)}'
             '</style>'
-            f'<h2 class="section">{_t("Find books and music")}</h2>{banner}{form}{rows}{setup}')
+            f'<h2 class="section">{_t("Find books and music")}</h2>{banner}{form}{rows}{setup}' + _DEBRID_FIND_JS)
     return HTMLResponse(_layout("Debrid", "/downloads", body), headers={"Cache-Control": "no-store"})
+
+
+_DEBRID_FIND_JS = '''<script>(function(){
+var state=document.getElementById("dbf-state"),list=document.getElementById("dbf-found");if(!state||!list)return;
+var d=state.dataset,rows=[],units=["B","KB","MB","GB","TB"];
+function size(b){if(!b)return"";var i=0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(i?1:0)+" "+units[i]}
+function row(r){var e=document.createElement("div");e.className="dbf-row";e.dataset.seeds=r.seeders||0;
+ var n=document.createElement("span");n.className="dbf-name";n.textContent=r.title;
+ var m=document.createElement("span");m.className="muted";m.textContent=" · "+r.indexer;n.appendChild(m);
+ var s=document.createElement("span");s.className="dbf-size";
+ s.textContent=[size(r.size),r.seeders==null?"":r.seeders+" "+d.sharing].filter(Boolean).join(" · ");
+ var f=document.createElement("form");f.method="post";f.action="/api/debrid/find/get";
+ var t=document.createElement("input");t.type="hidden";t.name="token";t.value=r.token;
+ var b=document.createElement("button");b.className="btn";b.type="submit";b.textContent=d.get;
+ f.appendChild(t);f.appendChild(b);e.appendChild(n);e.appendChild(s);e.appendChild(f);return e}
+function add(r){var e=row(r),k=+e.dataset.seeds,c=list.children,i=0;          // the most shared stay on top
+ while(i<c.length&&+c[i].dataset.seeds>=k)i++;list.insertBefore(e,c[i]||null)}
+function line(text){if(!text)return;var m=JSON.parse(text);
+ (m.results||[]).forEach(add);
+ state.textContent=m.done+" / "+m.sites+" "+d.answered+(m.done===m.sites&&!list.children.length?" · "+d.none:"")}
+fetch("/api/debrid/find/search?"+new URLSearchParams({kind:d.kind,q:d.q}),{headers:{"Accept":"application/x-ndjson"}})
+.then(function(r){if(!r.ok||!r.body)throw 0;var reader=r.body.getReader(),dec=new TextDecoder(),buf="";
+ function pump(){return reader.read().then(function(x){buf+=dec.decode(x.value||new Uint8Array(),{stream:!x.done});
+  var parts=buf.split("\\n");buf=parts.pop();parts.forEach(line);if(x.done){line(buf);return}return pump()})}
+ return pump()}).catch(function(){state.textContent=d.failed})})();</script>'''
+
+
+@app.get("/api/debrid/find/search")
+async def debrid_find_search(kind: str = "books", q: str = ""):
+    """One line for each site as it answers: what it found, and how many have answered."""
+    import debrid_find
+    if kind not in debrid_find.KINDS or (kind == "books-18" and not await _is_nsfw_enabled()):
+        return JSONResponse({"status": "error"}, status_code=400)
+    q = " ".join(q.split())
+    if not 2 <= len(q) <= 200:
+        return JSONResponse({"status": "error"}, status_code=400)
+    async with db_pool.acquire() as conn:
+        feeds, key = await _debrid_find_config(conn)
+
+    async def lines():
+        if not feeds:
+            yield json.dumps({"done": 0, "sites": 0, "results": []}) + "\n"
+            return
+        async for name, done, total, new in debrid_find.search_each(feeds, key, kind, q):
+            yield json.dumps({"site": name, "done": done, "sites": total, "failed": new is None,
+                              "results": [{"title": r["title"], "size": r["size"], "seeders": r["seeders"],
+                                           "indexer": r["indexer"], "token": r["token"]} for r in (new or [])]}) + "\n"
+    return StreamingResponse(lines(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/debrid/find/settings")

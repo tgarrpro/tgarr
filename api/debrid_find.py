@@ -97,36 +97,92 @@ def parse(body,feed):
     return results
 
 
-async def search(feeds,key,kind,query,get=_get):
-    """(results with the most shared first, feeds that did not answer). Each result has a token to take it by."""
-    if kind not in KINDS: raise ValueError('invalid kind')
-    query=' '.join((query or '').split())
-    if not 2<=len(query)<=200: raise ValueError('invalid query')
-    async def one(feed):
-        url=feed+'/api?'+urllib.parse.urlencode({'t':'search','q':query,'cat':KINDS[kind][1],'limit':str(ASK_FOR),'apikey':key or ''})
-        status,_,body=await asyncio.to_thread(get,url)
-        if status!=200: raise ValueError('no answer')
-        return parse(body,feed)
-    replies=await asyncio.gather(*(one(feed) for feed in feeds),return_exceptions=True)
-    results=[];seen=set();failed=0
-    words=query.casefold().split()
-    for reply in replies:
-        if isinstance(reply,BaseException): failed+=1; continue
-        for result in reply:
-            mark=result['hash'] or result['link']
-            # a site that finds nothing may answer with whatever is popular: only what is named for the search is listed
-            name=result['title'].casefold()
-            if mark in seen or not all(word in name for word in words): continue
-            seen.add(mark); results.append(result)
-    results.sort(key=lambda r:(-(r['seeders'] or 0),r['title']))
-    results=results[:200]
+_ALL=re.compile(r'^(?P<base>.+/indexers)/all(?P<tail>/results/torznab)$')
+_sites={}                      # an all-sites feed -> (known until, its sites' own feeds)
+_threads=None
+
+
+def _run(function,*args):
+    """Sites are asked side by side, on threads of their own: a slow site holds nothing else up."""
+    global _threads
+    if _threads is None:
+        import concurrent.futures
+        _threads=concurrent.futures.ThreadPoolExecutor(max_workers=24,thread_name_prefix='find')
+    return asyncio.get_running_loop().run_in_executor(_threads,function,*args)
+
+
+async def sites(feeds,key,get=_get):
+    """[(name, feed)] to ask one by one. Jackett's feed over all its sites is asked which sites it has."""
+    out=[]
+    for feed in feeds:
+        match=_ALL.match(feed)
+        if not match: out.append((urllib.parse.urlsplit(feed).netloc,feed)); continue
+        known=_sites.get(feed)
+        if not known or known[0]<time.monotonic():
+            try:
+                status,_,body=await _run(get,feed+'/api?'+urllib.parse.urlencode({'t':'indexers','configured':'true','apikey':key or ''}),MAX_REPLY,20)
+                if status!=200 or b'<!DOCTYPE' in body[:2048] or b'<!ENTITY' in body: raise ValueError('no list')
+                ids=[(x.get('id') or '',(x.findtext('title') or x.get('id') or '')[:80]) for x in ET.fromstring(body).iter('indexer')]
+                each=[(name,match.group('base')+'/'+urllib.parse.quote(ident,safe='')+match.group('tail'))
+                      for ident,name in ids if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',ident)]
+                if not each: raise ValueError('no sites')
+                known=(time.monotonic()+600,each); _sites[feed]=known
+            except Exception:
+                known=(0,[(urllib.parse.urlsplit(feed).netloc,feed)])        # asked as one, as before
+        out.extend(known[1])
+    return out[:200]
+
+
+def _keep(results,kind):
     now=time.monotonic()
     for token in [t for t,(until,_) in _found.items() if until<now]: _found.pop(token,None)
     while len(_found)+len(results)>KEEP_RESULTS and _found: _found.pop(next(iter(_found)))
     for result in results:
         result['kind']=kind; result['token']=secrets.token_urlsafe(18)
         _found[result['token']]=(now+KEEP_SECONDS,result)
-    return results,failed
+
+
+async def search_each(feeds,key,kind,query,get=_get,patience=30):
+    """As each site answers: (its name, how many have answered, how many are asked, its new results or None if it failed).
+
+    Only what is named for the search is listed: a site that finds nothing may answer with
+    whatever is popular. The same torrent from a second site is not listed again."""
+    if kind not in KINDS: raise ValueError('invalid kind')
+    query=' '.join((query or '').split())
+    if not 2<=len(query)<=200: raise ValueError('invalid query')
+    words=query.casefold().split(); seen=set()
+    asked=await sites(feeds,key,get)
+    async def one(name,feed):
+        url=feed+'/api?'+urllib.parse.urlencode({'t':'search','q':query,'cat':KINDS[kind][1],'limit':str(ASK_FOR),'apikey':key or ''})
+        try:
+            status,_,body=await asyncio.wait_for(_run(get,url,MAX_REPLY,patience),timeout=patience+5)
+            if status!=200: raise ValueError('no answer')
+            return name,parse(body,feed)
+        except Exception:
+            return name,None
+    done=0
+    for answer in asyncio.as_completed([one(name,feed) for name,feed in asked]):
+        name,results=await answer; done+=1
+        new=None
+        if results is not None:
+            new=[]
+            for result in results:
+                mark=result['hash'] or result['link']; title=result['title'].casefold()
+                if mark in seen or not all(word in title for word in words): continue
+                seen.add(mark); result['indexer']=result['indexer'] or name; new.append(result)
+            new.sort(key=lambda r:(-(r['seeders'] or 0),r['title']))
+            new=new[:200]; _keep(new,kind)
+        yield name,done,len(asked),new
+
+
+async def search(feeds,key,kind,query,get=_get):
+    """(every site's results with the most shared first, sites that did not answer)."""
+    results=[];failed=0
+    async for _,_,_,new in search_each(feeds,key,kind,query,get):
+        if new is None: failed+=1
+        else: results.extend(new)
+    results.sort(key=lambda r:(-(r['seeders'] or 0),r['title']))
+    return results[:400],failed
 
 
 def found(token):
@@ -141,7 +197,7 @@ async def source(result,get=_get):
     link=result['link']
     here=urllib.parse.urlsplit(result['feed']); there=urllib.parse.urlsplit(link)
     if (there.scheme,there.netloc)!=(here.scheme,here.netloc): raise ValueError('the result is not served by the feed')
-    status,location,body=await asyncio.to_thread(get,link,debrid_identity.MAX_TORRENT_BYTES)
+    status,location,body=await _run(get,link,debrid_identity.MAX_TORRENT_BYTES)
     if location is not None:
         if not location.startswith('magnet:'): raise ValueError('the result leads elsewhere')
         debrid_identity.magnet_hash(location); return {'magnet':location}
