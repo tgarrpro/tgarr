@@ -70,7 +70,7 @@ jobs:
         working-directory: api
         env:
           DB_DSN: postgresql://postgres:tgarr_test_only@127.0.0.1:5432/postgres
-        run: python test_bot_product_integration.py && python test_bot_target_queue_pg.py && python test_bot_mirror_search_pg.py && python test_usenet_legacy_pg.py && python test_debrid_jobs_pg.py && python test_debrid_library_pg.py && python test_debrid_config_pg.py && python test_debrid_arr_e2e_pg.py
+        run: python test_bot_product_integration.py && python test_bot_target_queue_pg.py && python test_bot_mirror_search_pg.py && python test_usenet_legacy_pg.py && python test_usenet_tidy_batches_pg.py && python test_debrid_jobs_pg.py && python test_debrid_library_pg.py && python test_debrid_config_pg.py && python test_debrid_arr_e2e_pg.py
       - name: Verify account isolation and source ranking
         working-directory: crawler
         env:

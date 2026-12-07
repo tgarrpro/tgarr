@@ -11079,21 +11079,34 @@ _UN_SKETCH_COLS = ("id", "name", "kind", "size", "grp", "poster", "posted_from",
 
 
 async def _usenet_tidy() -> dict:
-    """Reconcile existing cards in short commits so startup DDL is not blocked.
+    """Put the kept cards in line with the rules, once for each set of rules.
 
-    Each batch uses the primary key rather than evaluating a regex while
-    holding a table-wide write transaction across the complete index.
-    Newly arriving cards are already screened at ingestion; a card inserted
-    behind the cursor is checked by the next periodic pass.
+    A card is screened when it arrives, so the whole index only has to be gone through again
+    when the rules themselves have changed. Going through it every hour, as before, took
+    longer than the hour once an index had a few million cards, and the shared-index reading
+    that waited behind it never ran. The pass works in short commits along the primary key,
+    remembers how far it got, and goes on from there after a restart.
     """
     R = usenet_rules
     out = {"labelled_adult": 0, "deleted": 0}
-    after = None
+    rules = hashlib.sha1(" # ".join((R.ADULT_NAME_SQL, R.ADULT_GROUP_SQL, R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL,
+                                       R.MINOR_SQL)).encode("utf-8", "replace")).hexdigest()[:16]
+    async def note(conn, where):
+        await conn.execute("""INSERT INTO config (key, value) VALUES ('usenet_tidy', $1)
+                              ON CONFLICT (key) DO UPDATE SET value = $1""", rules + "|" + where)
+    async with db_pool.acquire() as conn:
+        seen = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_tidy'") or ""
+    was, _, where = seen.partition("|")
+    if was == rules and where == "done":
+        return out
+    after = where[1:] if was == rules and where.startswith(">") else ""
+    pages = 0
     while True:
         async with db_pool.acquire() as conn:
             ids = [r["id"] for r in await conn.fetch(
-                "SELECT id FROM usenet_cards WHERE ($1::text IS NULL OR id>$1) ORDER BY id LIMIT 256", after)]
+                "SELECT id FROM usenet_cards WHERE id>$1 ORDER BY id LIMIT 2000", after)]
             if not ids:
+                await note(conn, "done")
                 break
             labelled = await conn.execute(
                 "UPDATE usenet_cards SET audience = 'nsfw' WHERE id=ANY($3::text[]) AND audience <> 'nsfw' AND (name ~* $1 OR grp ~* $2)",
@@ -11101,10 +11114,13 @@ async def _usenet_tidy() -> dict:
             gone = await conn.execute(
                 "DELETE FROM usenet_cards WHERE id=ANY($4::text[]) AND (name ~* $1 OR grp ~* $2 OR (audience = 'nsfw' AND name ~* $3))",
                 R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL, R.MINOR_SQL, ids)
+            after = ids[-1]
+            pages += 1
+            if pages % 10 == 0:
+                await note(conn, ">" + after)
         out["labelled_adult"] += int(labelled.split()[-1])
         out["deleted"] += int(gone.split()[-1])
-        after = ids[-1]
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
     if out["labelled_adult"] or out["deleted"]:
         logging.getLogger("tgarr").info("[usenet] cards put in line with the rules: %s", out)
     return out
@@ -11274,19 +11290,21 @@ def _usenet_index_state(state: str) -> None:
 async def _usenet_index_worker():
     logu = logging.getLogger("tgarr")
     await asyncio.sleep(40)
-    tidied = 0.0
     failed = {}                                    # window id -> when reading it last failed
+
+    async def tidy():
+        # beside the reading, never in front of it; does nothing unless the rules have changed
+        try:
+            began = time.time()
+            out = await _usenet_tidy()
+            if time.time() - began > 5:
+                logu.info("[usenet] kept cards gone through in %d s: %s", time.time() - began, out)
+        except Exception as e:
+            logu.warning("[usenet] tidy: %s", e)
+    _UN_INDEX["tidy"] = asyncio.create_task(tidy())
     while True:
         w = None
         try:
-            if time.time() - tidied > 3600:            # at start, and every hour: whatever way cards came in
-                tidied = time.time()
-                try:
-                    logu.info("[usenet-index] tidying what is kept")
-                    await _usenet_tidy()
-                    logu.info("[usenet-index] tidied in %d s", time.time() - tidied)
-                except Exception as e:
-                    logu.warning("[usenet] tidy: %s", e)
             cfg = await _usenet_cfg(fresh=True)
             if not (cfg.get("index") and cfg.get("enabled") and cfg.get("host")):
                 _usenet_index_state("off")
