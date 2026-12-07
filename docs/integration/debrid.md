@@ -1,6 +1,6 @@
 # Debrid downloads with Sonarr and Radarr
 
-Since tgarr 0.5.20, tgarr can act as a qBittorrent-compatible **download client** backed by a Debrid provider. Sonarr or Radarr still needs an indexer that finds releases. tgarr does not search torrent sites, provide a torrent index, or require you to submit a torrent manually.
+Since tgarr 0.5.20, tgarr can act as a qBittorrent-compatible **download client** backed by a Debrid provider. Sonarr or Radarr still needs an indexer that finds releases. tgarr has no torrent index of its own and no box to paste a torrent or magnet into. Since 0.5.21 it can also search your own Jackett or Prowlarr for books and music (see below).
 
 The flow is:
 
@@ -52,6 +52,21 @@ For containers on the same machine, mount the same host downloads directory into
 
 When at least one Debrid provider is enabled, the **Downloads → Debrid** tab shows Debrid jobs and their local download progress. Sonarr/Radarr also shows the job in its activity queue. Once tgarr has downloaded the files, *arr imports them according to its normal library settings.
 
+## Slots that stop moving
+
+Some providers allow only a few torrents at a time. A torrent without seeders would hold its slot for ever, so tgarr gives the slot back: a torrent that made no progress for 2 hours while another one of the same account waits, or for 24 hours in any case, is removed at the provider and its job is marked failed. Jobs you delete in *arr are removed at the provider too. This works with TorBox and Real-Debrid.
+
+## Books and music
+
+Sonarr and Radarr do not handle magazines, books or albums. For these, tgarr can ask your own Jackett or Prowlarr and put the result on its own shelves:
+
+1. Open **Settings → Debrid** and enter the Torznab feed address and API key of your Jackett or Prowlarr. A Jackett "all" feed is searched site by site.
+2. Open **Downloads → Debrid → Find books and music**, choose books, adult books or music, and search. Results appear as each site answers.
+3. Choose a result. A pack with many files first asks which files you want; the list is sorted by path. After a pack has finished, the **files** link lets you fetch more files from it.
+4. Finished files appear in tgarr's library under **From Debrid** (adult books under **From Debrid (18+)**).
+
+Only books and music are searched this way. Films and series still come from the indexer you set up in Sonarr or Radarr. With many downloads, the Debrid tab shows 50 jobs per page and can be filtered by name and by state.
+
 ## What this integration does
 
 - Implements the qBittorrent-compatible download-client API needed by Sonarr/Radarr.
@@ -59,6 +74,6 @@ When at least one Debrid provider is enabled, the **Downloads → Debrid** tab s
 - Downloads the resulting file data from the provider to tgarr's configured local downloads directory.
 - Reports job status to Sonarr/Radarr so completed-download handling can import the files.
 
-It does not include a torrent indexer or search engine, connect tgarr itself to a peer swarm, or seed files to peers from your machine. The Debrid provider processes the torrent on its service; network behavior and account limits depend on that provider.
+It does not include a torrent index, connect tgarr itself to a peer swarm, or seed files to peers from your machine. The Debrid provider processes the torrent on its service; network behavior and account limits depend on that provider.
 
 For the existing Newznab indexer and SABnzbd-compatible client used for Telegram, Usenet and Internet Archive downloads, see [Sonarr / Radarr integration](sonarr.md).

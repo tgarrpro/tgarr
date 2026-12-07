@@ -41,7 +41,9 @@ jobs:
       - name: Update-notice and operator-panel tests
         run: |
           pip install -q fastapi==0.115.0 asyncpg==0.30.0 python-multipart==0.0.12 httpx 'qrcode[pil]==7.4.2'
-          (cd api && python test_update.py && python test_updater.py && python test_packs.py && python test_access.py && python test_usenet.py && python test_screentime.py && python test_export.py && python test_localfiles.py && python test_names.py && python test_usenet_scan.py && python test_tts_text.py && python test_vision.py && python test_usenet_fetch.py && python test_usenet_shelf.py && python test_usenet_guard.py && python test_archive_org.py && python test_transcode.py && python test_textbook.py && python test_ownbooks.py && python test_i18n.py && python test_progress.py && python test_courses.py && python test_catalogue.py && python test_tts_worker.py && python test_guards.py && python -m unittest test_version_poll test_bot_catalog test_bot_discover_runtime test_csam_patterns test_bot_search_client test_bot_newznab_title test_debrid_downloads test_usenet_legacy test_usenet_client_transport test_debrid_identity test_debrid_manifest test_debrid_transfer test_debrid_storage test_debrid_resume_storage test_debrid_resume_tls test_debrid_worker test_debrid_config test_debrid_view test_debrid_cancel_transfer test_debrid_real test_debrid_alldebrid test_debrid_premiumize test_debrid_torbox test_debrid_qbit && python test_debrid_qbit_asgi.py)
+          (cd api && python test_update.py && python test_updater.py && python test_packs.py && python test_access.py && python test_usenet.py && python test_screentime.py && python test_export.py && python test_localfiles.py && python test_names.py && python test_usenet_scan.py && python test_tts_text.py && python test_vision.py && python test_usenet_fetch.py && python test_usenet_shelf.py && python test_usenet_guard.py && python test_archive_org.py && python test_transcode.py && python test_textbook.py && python test_ownbooks.py && python test_i18n.py && python test_progress.py && python test_courses.py && python test_catalogue.py && python test_tts_worker.py && python test_guards.py && python -m unittest test_version_poll test_bot_catalog test_bot_discover_runtime test_csam_patterns test_bot_search_client test_bot_newznab_title test_debrid_downloads test_usenet_legacy test_usenet_client_transport test_debrid_identity test_debrid_manifest test_debrid_transfer test_debrid_storage test_debrid_resume_storage test_debrid_resume_tls test_debrid_worker test_debrid_config test_debrid_view test_debrid_cancel_transfer test_debrid_real test_debrid_alldebrid test_debrid_premiumize test_debrid_torbox test_debrid_qbit test_debrid_library test_debrid_find && python test_debrid_qbit_asgi.py)
+          pip install -q pyflakes==3.2.0
+          (python -m pyflakes api/*.py crawler/*.py registry/*.py || true) | grep 'undefined name' && exit 1 || true
           (cd registry && python test_admin.py && python test_webcrawl.py && python test_seeds.py)
 
   bot-integration:
@@ -68,7 +70,7 @@ jobs:
         working-directory: api
         env:
           DB_DSN: postgresql://postgres:tgarr_test_only@127.0.0.1:5432/postgres
-        run: python test_bot_product_integration.py && python test_bot_target_queue_pg.py && python test_bot_mirror_search_pg.py && python test_usenet_legacy_pg.py && python test_debrid_jobs_pg.py && python test_debrid_config_pg.py && python test_debrid_arr_e2e_pg.py
+        run: python test_bot_product_integration.py && python test_bot_target_queue_pg.py && python test_bot_mirror_search_pg.py && python test_usenet_legacy_pg.py && python test_debrid_jobs_pg.py && python test_debrid_library_pg.py && python test_debrid_config_pg.py && python test_debrid_arr_e2e_pg.py
       - name: Verify account isolation and source ranking
         working-directory: crawler
         env:

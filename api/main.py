@@ -762,6 +762,7 @@ async def _startup():
     asyncio.create_task(_update_check_worker())
     asyncio.create_task(_packs_heal())
     _DEBRID_TASK = asyncio.create_task(debrid_runner.run(db_pool, '/downloads'))
+    asyncio.create_task(_debrid_library_worker())
 
 
 async def _migrate_schema():
@@ -4686,7 +4687,7 @@ async def epub_render(msg_id: int, request: Request):
 # untouched in the browser's own viewer (text selection, search, printing).
 # ════════════════════════════════════════════════════════════════════
 _PDF_INFO_CACHE: dict = {}            # path -> (mtime, info)
-_PDF_PAGE_CACHE: "collections.OrderedDict" = None
+_PDF_PAGE_CACHE = None            # an OrderedDict once the first page is drawn
 _PDF_PAGE_CACHE_MAX = 48
 _PDF_RENDER_SEM = None
 _PDF_WIDTHS = (800, 1000, 1200, 1400, 1600, 1800, 2000, 2400, 2800, 3200)
@@ -7031,6 +7032,291 @@ async def api_export_delete(job_id: int):
                WHERE id = ANY($1::bigint[]) AND local_path = '__user_queued__'""", j["msg_ids"])
         await conn.execute("DELETE FROM exports WHERE id = $1", job_id)
     return {"status": "ok"}
+
+
+# ════════════════════════════════════════════════════════════════════
+# Books through Debrid, for tgarr's own reader (debrid_library.py). A download-client
+# category of tgarr's own ("books", "books-18") is nobody else's: what finishes in it goes on
+# the shelves here like a file from Usenet or the Internet Archive. tgarr finds nothing by
+# itself and takes no link by hand - the job comes from the program pointed at the client.
+# ════════════════════════════════════════════════════════════════════
+def _debrid_shelf_files(info_hash: str, keep) -> list:
+    """(path below /downloads, size, time) of what a finished job left on the disk."""
+    base = os.path.join("/downloads", "tgarr", "debrid-" + info_hash)
+    out = []
+    for folder, _dirs, names in os.walk(base):
+        for name in names:
+            full = os.path.join(folder, name)
+            inner = os.path.relpath(full, base).replace(os.sep, "/")
+            if os.path.islink(full) or not os.path.isfile(full) or (keep is not None and inner not in keep):
+                continue
+            if not localfiles.classify(name):
+                continue
+            st = os.stat(full)
+            out.append((os.path.relpath(full, "/downloads").replace(os.sep, "/"), st.st_size, int(st.st_mtime)))
+    return sorted(out)
+
+
+async def _debrid_shelve_once() -> int:
+    import debrid_library
+    n = 0
+    async with db_pool.acquire() as conn:
+        jobs = await debrid_library.unshelved(conn)
+    for job in jobs:
+        root = debrid_library.root_of(job["category"])
+        files = await asyncio.to_thread(_debrid_shelf_files, job["info_hash"], debrid_library.chosen_of(job))
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                have = {r[0] for r in await conn.fetch(
+                    "SELECT local_path FROM messages WHERE local_path = ANY($1::text[])", [f[0] for f in files])}
+                new = [f for f in files if f[0] not in have]
+                if new:
+                    await _local_add(conn, root, new)
+                    await conn.execute("UPDATE messages SET caption = $2 WHERE local_path = ANY($1::text[]) AND caption IS NULL",
+                                       [f[0] for f in new], (job["name"] or "")[:500] or None)
+                    if root == debrid_library.ADULT_ROOT:
+                        await conn.execute("UPDATE channels SET audience = 'nsfw', audience_manual = TRUE WHERE tg_chat_id = $1",
+                                           localfiles.chat_id(root))
+                await debrid_library.shelved(conn, job["info_hash"])
+        n += len(new)
+        log.info("[debrid] %s: %d file(s) put on the shelf", job["info_hash"][:8], len(new))
+    return n
+
+
+async def _debrid_library_worker():
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await _debrid_shelve_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("[debrid] shelving: %s", type(e).__name__)
+        await asyncio.sleep(30)
+
+
+async def _debrid_find_config(conn):
+    rows = await conn.fetch("SELECT key,value FROM config WHERE key IN ('torznab_feeds','torznab_key')")
+    values = {r["key"]: r["value"] or "" for r in rows}
+    import debrid_find
+    try:
+        feeds = debrid_find.clean_feeds(values.get("torznab_feeds", ""))
+    except ValueError:
+        feeds = []
+    return feeds, values.get("torznab_key", "")
+
+
+@app.get("/downloads/debrid/find", response_class=HTMLResponse)
+async def debrid_find_page(kind: str = "books", q: str = "", note: str = ""):
+    """Books and music from the household's own Jackett or Prowlarr. tgarr has no torrent index."""
+    import debrid_find
+    adult = await _is_nsfw_enabled()
+    kinds = [("books", "Books"), ("music", "Music")] + ([("books-18", "Books (18+)")] if adult else [])
+    if kind not in dict(kinds):
+        kind = "books"
+    async with db_pool.acquire() as conn:
+        feeds, key = await _debrid_find_config(conn)
+    esc = lambda v: html.escape(v, quote=True)
+    q = " ".join(q.split())[:200]
+    options = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>{_t(label)}</option>' for k, label in kinds)
+    # the sites are asked one by one by the page, and each one's results are shown as it answers
+    rows = ("" if not (len(q) >= 2 and feeds) else
+            f'<p id="dbf-state" class="muted" data-kind="{esc(kind)}" data-q="{esc(q)}" data-get="{esc(_t("Get"))}" '
+            f'data-sharing="{esc(_t("sharing"))}" data-answered="{esc(_t("sites answered"))}" '
+            f'data-none="{esc(_t("nothing here yet"))}" data-failed="{esc(_t("The search could not be run."))}">&hellip;</p>'
+            '<div id="dbf-found"></div>')
+    notes = {"added": _t("Added. A large pack waits under Debrid until its files are chosen."),
+             "gone": _t("That result is no longer listed. Search again."),
+             "failed": _t("That result could not be taken."),
+             "noprovider": _t("No Debrid account is turned on."),
+             "saved": _t("Saved"), "invalid": _t("The feed addresses are not valid.")}
+    banner = f'<p class="pill accent">{notes[note]}</p>' if note in notes else ""
+    setup = (f'<details class="dbf-box"{"" if feeds else " open"}><summary>{_t("Your own Jackett or Prowlarr")}</summary>'
+             f'<p class="muted">{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>'
+             f'<form method="post" action="/api/debrid/find/settings" style="display:grid;gap:14px;max-width:720px">'
+             f'<label>{_t("Torznab feed addresses, one per line")}'
+             f'<textarea name="feeds" rows="3" class="dbf-field" placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">'
+             f'{html.escape(chr(10).join(feeds))}</textarea></label>'
+             f'<label>{_t("API key")}<input type="password" name="key" autocomplete="new-password" class="dbf-field" '
+             f'placeholder="{esc(_t("Token saved") if key else "")}"></label>'
+             f'<div><button class="btn" type="submit">{_t("Save")}</button></div></form></details>')
+    form = ("" if not feeds else
+            f'<form method="get" action="/downloads/debrid/find" class="dbf-bar"><select name="kind" class="dbf-field">{options}</select>'
+            f'<input type="search" name="q" value="{esc(q)}" minlength="2" maxlength="200" required autofocus class="dbf-field" style="flex:1;min-width:200px">'
+            f'<button class="btn primary" type="submit">{_t("Search")}</button></form>')
+    body = ('<style>.dbf-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding:7px 4px;'
+            'border-bottom:1px solid var(--line,#8883);align-items:center}.dbf-name{overflow-wrap:anywhere}'
+            '.dbf-size{white-space:nowrap;opacity:.7}.dbf-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 0}'
+            '.dbf-field{box-sizing:border-box;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}textarea.dbf-field{height:auto;width:100%;line-height:1.45;resize:vertical}.dbf-field:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.dbf-box{margin-top:28px;padding:16px 18px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}.dbf-box summary{cursor:pointer;font-weight:600}.dbf-box label{display:flex;flex-direction:column;gap:6px;color:var(--muted)}'
+            '</style>'
+            f'<h2 class="section">{_t("Find books and music")}</h2>{banner}{form}{rows}{setup}' + _DEBRID_FIND_JS)
+    return HTMLResponse(_layout("Debrid", "/downloads", body), headers={"Cache-Control": "no-store"})
+
+
+_DEBRID_FIND_JS = '''<script>(function(){
+var state=document.getElementById("dbf-state"),list=document.getElementById("dbf-found");if(!state||!list)return;
+var d=state.dataset,rows=[],units=["B","KB","MB","GB","TB"];
+function size(b){if(!b)return"";var i=0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(i?1:0)+" "+units[i]}
+function row(r){var e=document.createElement("div");e.className="dbf-row";e.dataset.seeds=r.seeders||0;
+ var n=document.createElement("span");n.className="dbf-name";n.textContent=r.title;
+ var m=document.createElement("span");m.className="muted";m.textContent=" · "+r.indexer;n.appendChild(m);
+ var s=document.createElement("span");s.className="dbf-size";
+ s.textContent=[size(r.size),r.seeders==null?"":r.seeders+" "+d.sharing].filter(Boolean).join(" · ");
+ var f=document.createElement("form");f.method="post";f.action="/api/debrid/find/get";
+ var t=document.createElement("input");t.type="hidden";t.name="token";t.value=r.token;
+ var b=document.createElement("button");b.className="btn";b.type="submit";b.textContent=d.get;
+ f.appendChild(t);f.appendChild(b);e.appendChild(n);e.appendChild(s);e.appendChild(f);return e}
+function add(r){var e=row(r),k=+e.dataset.seeds,c=list.children,i=0;          // the most shared stay on top
+ while(i<c.length&&+c[i].dataset.seeds>=k)i++;list.insertBefore(e,c[i]||null)}
+function line(text){if(!text)return;var m=JSON.parse(text);
+ (m.results||[]).forEach(add);
+ state.textContent=m.done+" / "+m.sites+" "+d.answered+(m.done===m.sites&&!list.children.length?" · "+d.none:"")}
+fetch("/api/debrid/find/search?"+new URLSearchParams({kind:d.kind,q:d.q}),{headers:{"Accept":"application/x-ndjson"}})
+.then(function(r){if(!r.ok||!r.body)throw 0;var reader=r.body.getReader(),dec=new TextDecoder(),buf="";
+ function pump(){return reader.read().then(function(x){buf+=dec.decode(x.value||new Uint8Array(),{stream:!x.done});
+  var parts=buf.split("\\n");buf=parts.pop();parts.forEach(line);if(x.done){line(buf);return}return pump()})}
+ return pump()}).catch(function(){state.textContent=d.failed})})();</script>'''
+
+
+@app.get("/api/debrid/find/search")
+async def debrid_find_search(kind: str = "books", q: str = ""):
+    """One line for each site as it answers: what it found, and how many have answered."""
+    import debrid_find
+    if kind not in debrid_find.KINDS or (kind == "books-18" and not await _is_nsfw_enabled()):
+        return JSONResponse({"status": "error"}, status_code=400)
+    q = " ".join(q.split())
+    if not 2 <= len(q) <= 200:
+        return JSONResponse({"status": "error"}, status_code=400)
+    async with db_pool.acquire() as conn:
+        feeds, key = await _debrid_find_config(conn)
+
+    async def lines():
+        if not feeds:
+            yield _json.dumps({"done": 0, "sites": 0, "results": []}) + "\n"
+            return
+        async for name, done, total, new in debrid_find.search_each(feeds, key, kind, q):
+            yield _json.dumps({"site": name, "done": done, "sites": total, "failed": new is None,
+                              "results": [{"title": r["title"], "size": r["size"], "seeders": r["seeders"],
+                                           "indexer": r["indexer"], "token": r["token"]} for r in (new or [])]}) + "\n"
+    return StreamingResponse(lines(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/debrid/find/settings")
+async def debrid_find_settings(request: Request):
+    import debrid_find
+    form = await request.form()
+    feeds, key = form.get("feeds"), form.get("key")
+    try:
+        if not isinstance(feeds, str) or len(feeds) > 12000 or not isinstance(key, str) or len(key) > 200:
+            raise ValueError("invalid settings")
+        cleaned = "\n".join(debrid_find.clean_feeds(feeds))
+    except ValueError:
+        return RedirectResponse("/downloads/debrid/find?note=invalid", status_code=303)
+    done = "/settings/debrid" if form.get("back") == "settings" else "/downloads/debrid/find?note=saved"
+    async with db_pool.acquire() as conn, conn.transaction():
+        await conn.execute("INSERT INTO config(key,value) VALUES('torznab_feeds',$1) "
+                           "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", cleaned)
+        if key.strip():                          # an empty box keeps the key that is saved
+            await conn.execute("INSERT INTO config(key,value) VALUES('torznab_key',$1) "
+                               "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", key.strip())
+    return RedirectResponse(done, status_code=303)
+
+
+@app.post("/api/debrid/find/get")
+async def debrid_find_get(request: Request):
+    """Take one result of a recent search: an ordinary Debrid job in the shelf category of its kind."""
+    import debrid_find, debrid_identity
+    form = await request.form()
+    result = debrid_find.found(form.get("token"))
+    if not result:
+        return RedirectResponse("/downloads/debrid/find?note=gone", status_code=303)
+    back = "/downloads/debrid/find?" + urllib.parse.urlencode({"kind": result["kind"]})
+    if result["kind"] == "books-18" and not await _is_nsfw_enabled():
+        return RedirectResponse(back + "&note=failed", status_code=303)
+    bindings = [account["binding"] for account in debrid_config.active(await _debrid_settings())]
+    if not bindings:
+        return RedirectResponse(back + "&note=noprovider", status_code=303)
+    try:
+        what = await asyncio.wait_for(debrid_find.source(result), timeout=60)
+        h = (debrid_identity.magnet_hash(what["magnet"]) if "magnet" in what
+             else debrid_identity.torrent_hash(what["torrent"]))
+        async with db_pool.acquire() as conn, conn.transaction():
+            await debrid_jobs.enqueue(conn, category=debrid_find.KINDS[result["kind"]][0], name=result["title"],
+                                      binding=bindings[int(h[:16], 16) % len(bindings)], allowed_bindings=bindings, **what)
+    except Exception as e:
+        log.info("[debrid] a found result was not taken: %s", type(e).__name__)
+        return RedirectResponse(back + "&note=failed", status_code=303)
+    return RedirectResponse(back + "&note=added", status_code=303)
+
+
+@app.get("/downloads/debrid/{info_hash}/files", response_class=HTMLResponse)
+async def debrid_files_page(info_hash: str):
+    import debrid_library
+    async with db_pool.acquire() as conn:
+        pack = await debrid_library.listing(conn, info_hash.lower())
+    if not pack:
+        return HTMLResponse(_layout("Debrid", "/downloads", f'<div class="empty-state"><div>{_t("nothing here yet")}</div></div>'),
+                            status_code=404)
+    rows = []
+    for i, f in enumerate(pack["files"]):
+        tick = " checked" if f["chosen"] else ""
+        # of a finished pack, what is here already stays ticked; the rest can be added
+        off = "" if pack["awaiting"] or (pack["more"] and not f["chosen"]) else " disabled"
+        rows.append(f'<label class="dbf-row"><input type="checkbox" name="f" value="{i}" data-size="{f["size"]}"{tick}{off}>'
+                    f'<span class="dbf-name">{html.escape(f["path"])}</span><span class="dbf-size">{_fmt_size(f["size"])}</span></label>')
+    total = sum(f["size"] for f in pack["files"])
+    head = (f'<p class="muted">{_t("more files") if pack["more"] else _t("choose files")} &middot; {len(pack["files"])} {_t("files")} &middot; {_fmt_size(total)}</p>')
+    if pack["awaiting"] or pack["more"]:
+        controls = (f'<div class="dbf-bar"><button type="button" class="btn" onclick="dbfAll(true)">{_t("select all")}</button>'
+                    f'<button type="button" class="btn" onclick="dbfAll(false)">{_t("select none")}</button>'
+                    f'<input type="search" id="dbf-q" class="dbf-field" placeholder="{_t("filter")}" oninput="dbfFilter()">'
+                    f'<span id="dbf-sum" class="muted"></span>'
+                    f'<button type="submit" class="btn primary">{_t("fetch the chosen files")}</button></div>')
+    else:
+        controls = f'<p class="muted">{_t("the choice is made")}</p>'
+    body = (f'<style>.dbf-row{{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:10px;padding:7px 4px;'
+            f'border-bottom:1px solid var(--line,#8883);align-items:center}}.dbf-name{{overflow-wrap:anywhere}}'
+            f'.dbf-size{{white-space:nowrap;opacity:.7}}.dbf-bar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;'
+            f'position:sticky;top:0;background:var(--bg,#fff);padding:8px 0;z-index:2}}'
+            f'.dbf-field{{box-sizing:border-box;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;'
+            f'background:var(--surface);color:var(--fg);font:inherit}}</style>'
+            f'<h2 class="section">{html.escape(pack["name"])}</h2>{head}'
+            f'<form method="post" action="/api/debrid/files/{html.escape(info_hash.lower())}">{controls}'
+            f'<div id="dbf-list">{"".join(rows)}</div></form>'
+            '<script>function dbfBoxes(){return Array.prototype.slice.call(document.querySelectorAll("#dbf-list input"))}'
+            'function dbfSum(){var n=0,b=0;dbfBoxes().forEach(function(x){if(x.checked&&!x.disabled){n++;b+=+x.dataset.size}});'
+            'var u=["B","KB","MB","GB","TB"],i=0;while(b>=1024&&i<4){b/=1024;i++}'
+            'var e=document.getElementById("dbf-sum");if(e)e.textContent=n+" \u00b7 "+b.toFixed(i?1:0)+" "+u[i]}'
+            'function dbfAll(v){dbfBoxes().forEach(function(x){if(!x.disabled&&x.parentNode.style.display!=="none")x.checked=v});dbfSum()}'
+            'function dbfFilter(){var q=document.getElementById("dbf-q").value.toLowerCase();dbfBoxes().forEach(function(x){'
+            'x.parentNode.style.display=x.parentNode.textContent.toLowerCase().indexOf(q)<0?"none":""})}'
+            'document.addEventListener("change",dbfSum);dbfSum()</script>')
+    return HTMLResponse(_layout("Debrid", "/downloads", body))
+
+
+@app.post("/api/debrid/files/{info_hash}")
+async def debrid_files_choose(info_hash: str, request: Request):
+    import debrid_library
+    form = await request.form()
+    try:
+        picks = sorted({int(v) for v in form.getlist("f")})
+    except (TypeError, ValueError):
+        return JSONResponse({"status": "error", "message": "invalid choice"}, status_code=400)
+    async with db_pool.acquire() as conn:
+        pack = await debrid_library.listing(conn, info_hash.lower())
+        if not pack or not (pack["awaiting"] or pack["more"]):
+            return JSONResponse({"status": "not_found"}, status_code=404)
+        if not picks or picks[0] < 0 or picks[-1] >= len(pack["files"]):
+            return RedirectResponse(f"/downloads/debrid/{info_hash.lower()}/files", status_code=303)
+        try:
+            ok = await (debrid_library.choose if pack["awaiting"] else debrid_library.more)(
+                conn, info_hash.lower(), [pack["files"][i]["path"] for i in picks])
+        except ValueError:
+            ok = False
+    if not ok:
+        return JSONResponse({"status": "not_found"}, status_code=404)
+    return RedirectResponse("/downloads?tab=debrid", status_code=303)
 
 
 @app.get("/exports", response_class=HTMLResponse)
@@ -12696,6 +12982,8 @@ poll();
 async def page_settings_debrid(request: Request):
     cfg = await _debrid_settings()
     base = _base_url(request)
+    async with db_pool.acquire() as conn:
+        _find_feeds, _find_key = await _debrid_find_config(conn)
     cards = []
     for key, label in (('real-debrid','Real-Debrid'),('alldebrid','AllDebrid'),('torbox','TorBox'),
                        ('premiumize','Premiumize')):
@@ -12748,6 +13036,15 @@ async def page_settings_debrid(request: Request):
 <span class="db-msg" style="margin-left:10px;color:var(--muted)"></span>
 <p>{_t("Host and port")}: <code>{html.escape(base)}</code><br/>{_t("URL Base")}: <code>/debrid</code></p>
 <p>{_t("If the download path differs between containers, configure a remote path mapping in Sonarr or Radarr.")}</p></div>
+<div class="db-box"><h3>{_t("Find books and music")}</h3>
+<p>{_t("tgarr knows no torrent site and keeps no index. It asks the Jackett or Prowlarr you run, for books and music only.")}</p>
+<form method="post" action="/api/debrid/find/settings"><input type="hidden" name="back" value="settings"/>
+<div class="db-grid" style="grid-template-columns:1fr">
+<label>{_t("Torznab feed addresses, one per line")}<textarea name="feeds" rows="3" class="db-token" style="height:auto"
+ placeholder="http://jackett:9117/api/v2.0/indexers/all/results/torznab">{html.escape(chr(10).join(_find_feeds))}</textarea></label>
+<label>{_t("API key")}<input name="key" type="password" autocomplete="new-password" placeholder="{_t('Token saved') if _find_key else ''}"/></label>
+</div><button class="btn" type="submit">{_t("Save")}</button>
+ <a href="/downloads/debrid/find" style="margin-left:10px">{_t("Find books and music")} &rarr;</a></form></div>
 <script>
 function dbClear(box){{if(box.checked)box.closest('.db-provider').querySelector('.db-on').checked=false;}}
 function dbToggle(box){{
@@ -16916,12 +17213,14 @@ async def _archive_activity() -> tuple:
 @app.get("/downloads", response_class=HTMLResponse)
 async def page_downloads(tab: str = "players", q: Optional[str] = None,
                          kind: Optional[str] = None, sort: str = "recent",
-                         fav: int = 0, offset: int = 0, limit: int = 50):
+                         fav: int = 0, offset: int = 0, limit: int = 50, show: str = "all"):
     # signed out: what is already saved from public channels can still be
     # opened; nothing can be fetched, paused or removed
     ro = not _signed_in()
     async with db_pool.acquire() as conn:
-        debrid_enabled, debrid_rows = await debrid_downloads.load(conn)
+        _t("active")          # a group of the Debrid list (debrid_downloads.bar asks for it by name)
+        debrid_enabled, debrid_rows, debrid_info = await debrid_downloads.page(
+            conn, q if tab == "debrid" else None, show, offset if tab == "debrid" else 0)
     tab = ("debrid" if tab == "debrid" and debrid_enabled else
            "archive" if tab == "archive" else "grabs" if (tab == "grabs" and not ro) else "players")
     # (the Internet Archive needs no account: its tab is there signed in or not)
@@ -17301,20 +17600,20 @@ function dlAct(id, action){
                 + (f' <span style="font-size:12px;opacity:.7">{n}</span>' if n else '') + '</a>')
     tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
             + _tab("players", _t("Opened in players"), len(fetches))
-            + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
+            + (_tab("debrid", "Debrid", debrid_info['busy']) if debrid_enabled else '')
             + _tab("grabs", _t("Grabs (Sonarr · Radarr · Grab button)"), len(active))
             + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>')
     if ro:
         tabs = ('<div style="display:flex;overflow-x:auto;border-bottom:1px solid var(--border);margin-bottom:20px">'
                 + _tab("players", _t("Opened in players"), len(fetches))
-                + (_tab("debrid", "Debrid", sum(r['state'] in debrid_downloads.BUSY for r in debrid_rows)) if debrid_enabled else '')
+                + (_tab("debrid", "Debrid", debrid_info['busy']) if debrid_enabled else '')
                 + _tab("archive", "🏛 " + _t("Internet Archive"), ar_busy) + '</div>'
                 + ('' if tab == 'debrid' else '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;'
                 'padding:12px 16px;margin-bottom:20px;color:var(--muted);font-size:14px">'
                 + _dl_html(_t("Not signed in: files already saved from public channels can be opened and downloaded. {a}Sign in to Telegram{b} to fetch more or to remove any.", a="\x01", b="\x02"),
                            '<a href="/login">', '</a>') + '</div>'))
     if tab == "debrid":
-        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{len(debrid_rows)}</span></h2>{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{refresh_js}'
+        body = f'{dl_css}{tabs}<h2 class="section">Debrid <span class="count">{debrid_info['counts']['all']:,}</span> <a class="pill accent" href="/downloads/debrid/find">{_t("Find books and music")} &rarr;</a></h2>{debrid_downloads.bar(debrid_info, _t)}{debrid_downloads.render(debrid_rows, _t, _fmt_size)}{_page_nav("/downloads", lambda offset=None: "?" + urllib.parse.urlencode({k: v for k, v in (("tab", "debrid"), ("show", debrid_info["show"]), ("q", debrid_info["q"]), ("offset", offset)) if v}), debrid_info["offset"], debrid_info["limit"], len(debrid_rows), debrid_info["total"])}{refresh_js}'
     elif tab == "archive":
         body = f'{dl_css}{tabs}{ar_html}{refresh_js}'
     elif tab == "players":
