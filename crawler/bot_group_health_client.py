@@ -46,9 +46,9 @@ async def verify_once(pool,client,limited_call,post,limit,uuid,resolve=bot_peers
         cursor=await conn.fetchval("SELECT value FROM config WHERE key='bot_group_health_directory_cursor'")
         try: cursor=int(cursor or 0)
         except (ValueError,TypeError): cursor=0
-        bots=await conn.fetch("SELECT bot_id FROM bot_index_bots WHERE verified AND health='live' AND bot_id>$1 AND EXISTS(SELECT 1 FROM bot_index_subscriptions sub WHERE sub.bot_id=bot_index_bots.bot_id AND sub.account_id=$3) ORDER BY bot_id LIMIT $2",cursor,MAX_BOTS,account)
+        bots=await conn.fetch("SELECT bot_id FROM bot_index_bots WHERE verified AND health='live' AND verification_scope='central' AND bot_id>$1 AND EXISTS(SELECT 1 FROM bot_index_subscriptions sub WHERE sub.bot_id=bot_index_bots.bot_id AND sub.account_id=$3) ORDER BY bot_id LIMIT $2",cursor,MAX_BOTS,account)
         if not bots and cursor:
-            bots=await conn.fetch("SELECT bot_id FROM bot_index_bots WHERE verified AND health='live' AND EXISTS(SELECT 1 FROM bot_index_subscriptions sub WHERE sub.bot_id=bot_index_bots.bot_id AND sub.account_id=$2) ORDER BY bot_id LIMIT $1",MAX_BOTS,account)
+            bots=await conn.fetch("SELECT bot_id FROM bot_index_bots WHERE verified AND health='live' AND verification_scope='central' AND EXISTS(SELECT 1 FROM bot_index_subscriptions sub WHERE sub.bot_id=bot_index_bots.bot_id AND sub.account_id=$2) ORDER BY bot_id LIMIT $1",MAX_BOTS,account)
         if not bots: return 0
         ids=[r['bot_id'] for r in bots]
         key='bot_group_health_tasks_'+hashlib.sha256(','.join(map(str,ids)).encode()).hexdigest()[:16]

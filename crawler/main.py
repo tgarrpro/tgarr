@@ -89,7 +89,7 @@ BACKFILL_LIMIT = int(os.environ.get("TG_BACKFILL_LIMIT", "5000"))
 PARSE_SCORE_MIN = float(os.environ.get("TG_PARSE_SCORE_MIN", "0.30"))
 DOWNLOAD_ROOT = os.environ.get("TG_DOWNLOAD_ROOT", "/downloads/tgarr")
 # Single source for the version this crawler reports to the registry.
-TGARR_VERSION = "0.5.20"
+TGARR_VERSION = "0.5.21"
 TGARR_UA = f"tgarr/{TGARR_VERSION} (+https://tgarr.me)"
 
 # ── adult (NSFW) classification ────────────────────────────────────────
@@ -8216,7 +8216,10 @@ async def _session_revoke_watcher():
         await asyncio.sleep(60)
 
 
-MEMBERSHIP_SYNC_INTERVAL_SEC = int(os.environ.get("TGARR_MEMBERSHIP_SYNC_INTERVAL_SEC", "60"))
+# A change in Telegram wakes the worker at once (coalesced to one look in thirty seconds), so
+# this is only the fallback for a change no update announced. Reading the whole chat list
+# every minute, day and night, was a steady load on the account for nothing.
+MEMBERSHIP_SYNC_INTERVAL_SEC = int(os.environ.get("TGARR_MEMBERSHIP_SYNC_INTERVAL_SEC", "900"))
 
 
 async def membership_sync_worker():

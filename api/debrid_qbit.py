@@ -214,7 +214,7 @@ def router(pool,settings,download_root):
         providers=[item[0] for item in bindings]; fingerprints=[item[1] for item in bindings]
         async with pool().acquire() as conn:
             rows=await conn.fetch('''SELECT info_hash,name,category,state,total_bytes,completed_bytes,content_path,created_at,finished_at,
-                    provider,account_fingerprint
+                    provider,account_fingerprint,provider_queued
                 FROM debrid_jobs WHERE state<>'deleted' AND ($1::text IS NULL OR category=$1)
                   AND ($2::text[] IS NULL OR info_hash=ANY($2))
                   AND EXISTS(SELECT 1 FROM unnest($3::text[],$4::text[]) p(provider,fingerprint)
@@ -223,6 +223,8 @@ def router(pool,settings,download_root):
         output=[]
         for row in rows:
             item=dict(row)
+            # held in the provider's own queue: that is waiting, not an error
+            if item['state'] in ('ambiguous','reconciling') and item.get('provider_queued'): item['state']='waiting'
             if (item.get('provider'),item.get('account_fingerprint')) not in enabled and item['state'] not in ('completed','failed','ambiguous'):
                 item['state']='paused'
             output.append(debrid_view.torrent(item,download_root))

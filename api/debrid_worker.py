@@ -3,6 +3,7 @@ import asyncio
 import functools
 import hashlib
 import json
+import logging
 import threading
 import debrid_jobs
 import debrid_config
@@ -10,6 +11,8 @@ import debrid_manifest
 import debrid_storage
 import debrid_transfer
 from debrid_real import ProviderError
+
+log=logging.getLogger('tgarr')
 
 
 async def submit_once(pool,provider,binding=None):
@@ -42,7 +45,8 @@ async def submit_once(pool,provider,binding=None):
             # the add: never submit the same torrent again automatically.
             outcome='ambiguous'; seconds=None
         async with pool.acquire() as conn:
-            await debrid_jobs.add_outcome(conn,info_hash,outcome,seconds)
+            # 'QUEUED': the provider took it into its own queue, with no job number yet
+            await debrid_jobs.add_outcome(conn,info_hash,outcome,seconds,queued=outcome=='ambiguous' and error.code=='QUEUED')
         return outcome
     except Exception:
         async with pool.acquire() as conn:
@@ -55,7 +59,7 @@ async def reconcile_once(pool,provider,binding=None):
     async with pool.acquire() as conn:
         job=await debrid_jobs.claim_ambiguous(conn,binding)
     if not job: return 'idle'
-    info_hash=job['info_hash']; matches=set(); complete=False
+    info_hash=job['info_hash']; matches=set(); complete=False; absent=False; queued=False
     try:
         # Offset pages can shift as the user's provider jobs change.  Only a
         # single complete page can establish uniqueness without a snapshot.
@@ -72,10 +76,22 @@ async def reconcile_once(pool,provider,binding=None):
             debrid_manifest.parse_info(info,ident,info_hash)
             async with pool.acquire() as conn:
                 return await debrid_jobs.reconcile_result(conn,info_hash,ident) or 'ambiguous'
+        # A provider that queues what its download slots cannot take says so in a list of its
+        # own. A job in it has arrived; it only has no number until the provider starts it.
+        waiting=getattr(provider,'queued',None)
+        if waiting is not None:
+            held=await waiting()
+            if not isinstance(held,list) or len(held)>1000: raise ValueError('invalid provider queue')
+            queued=info_hash in held
+        # The whole list (and the queue) was read and the hash is in neither: the add did not arrive.
+        absent=complete and not matches and not queued
     except Exception:
-        pass
+        absent=False; queued=False
     async with pool.acquire() as conn:
-        return await debrid_jobs.reconcile_result(conn,info_hash) or 'ambiguous'
+        state=await debrid_jobs.reconcile_result(conn,info_hash,absent=absent,queued=queued and not matches) or 'ambiguous'
+    if state=='failed':
+        log.warning('[debrid] %s: could not tell whether the provider took the job; given up - add it again to retry',info_hash[:8])
+    return state
 
 
 async def poll_once(pool,provider,binding=None):
@@ -93,6 +109,9 @@ async def poll_once(pool,provider,binding=None):
         manifest=debrid_manifest.parse_info(raw,provider_id,info_hash)
         name=manifest['name']
         state=manifest['status']; files=manifest['files']
+        if manifest['progress'] is not None and state not in ('downloaded','magnet_error','error','virus','dead'):
+            async with pool.acquire() as conn:
+                await debrid_jobs.note_progress(conn,info_hash,provider_id,manifest['progress'])
         if state in ('magnet_error','error','virus','dead'): return await finish('failed')
         if state=='waiting_files_selection':
             if not files: return await finish('waiting',300)
@@ -121,6 +140,39 @@ async def poll_once(pool,provider,binding=None):
         return await finish('waiting',300)
 
 
+async def reclaim_once(pool,provider,binding=None):
+    """Give back one download slot that a dead torrent or a removed job is holding."""
+    remove=getattr(provider,'remove',None)
+    if remove is None: return 'idle'
+    async with pool.acquire() as conn:
+        gone=await debrid_jobs.claim_abandoned(conn,binding)
+    if gone:
+        try:
+            await remove(gone['provider_id'])
+        except Exception:
+            return 'waiting'                                   # tried again in an hour
+        async with pool.acquire() as conn:
+            await debrid_jobs.released(conn,gone['info_hash'],gone['provider_id'])
+        log.info('[debrid] %s: removed here, taken off the provider as well',gone['info_hash'][:8])
+        return 'released'
+    async with pool.acquire() as conn:
+        job=await debrid_jobs.claim_stalled(conn,binding)
+    if not job: return 'idle'
+    info_hash,provider_id=job['info_hash'],job['provider_id']
+    try:
+        await remove(provider_id)
+    except Exception:
+        async with pool.acquire() as conn:
+            await debrid_jobs.poll_outcome(conn,info_hash,provider_id,'waiting',3600)
+        return 'waiting'
+    async with pool.acquire() as conn:
+        state=await debrid_jobs.poll_outcome(conn,info_hash,provider_id,'failed') or 'stale'
+    log.warning('[debrid] %s: the provider got no further than %d%% in %d hours (nobody is sharing it); '
+                'taken off the provider so its slot is free - add another release',
+                info_hash[:8],int(job['provider_progress'] or 0),job['hours'] or 0)
+    return state
+
+
 class _TransferStop:
     """Combine a runner shutdown with a per-provider cancellation."""
     def __init__(self,outer):
@@ -139,9 +191,14 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
     # Cancelling one provider must not stop the runner for every provider.
     # The runner's separate shutdown event is observed by the heartbeat.
     stop_event=_TransferStop(stop)
-    async def finish(path=None):
+    async def finish(path=None,why=None):
         async with pool.acquire() as conn:
-            return await debrid_jobs.download_outcome(conn,info_hash,provider_id,path) or 'stale'
+            state=await debrid_jobs.download_outcome(conn,info_hash,provider_id,path) or 'stale'
+        if path is None and state in ('ready','failed'):
+            # the reason only: links, file names and credentials never enter the log
+            log.warning('[debrid] %s: download did not finish (%s); %s',info_hash[:8],why or 'stopped',
+                        'given up' if state=='failed' else 'will be tried again')
+        return state
     async def heartbeat():
         async def pulse():
             async with pool.acquire() as conn:
@@ -163,14 +220,14 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
         manifest=debrid_manifest.parse_info(await provider.info(provider_id,info_hash),provider_id,info_hash)
         files=[f for f in manifest['files'] if f['selected']]
         links=manifest['links']
-        if manifest['status']!='downloaded' or not files or len(files)!=len(links): return await finish()
-        if sum(f['size'] for f in files)!=job['total_bytes']: return await finish()
+        if manifest['status']!='downloaded' or not files or len(files)!=len(links): return await finish(why='the provider no longer lists it as ready')
+        if sum(f['size'] for f in files)!=job['total_bytes']: return await finish(why='the provider reports another size')
         completed=0
         for file,link in zip(files,links):
-            if stop_event.is_set(): return await finish()
+            if stop_event.is_set(): return await finish(why='stopped')
             resolved=await provider.unrestrict(link)
             if not isinstance(resolved,dict) or resolved.get('filesize')!=file['size']:
-                return await finish()
+                return await finish(why='the link is for another size')
             url=debrid_manifest.safe_link(resolved.get('download'))
             # The internal heartbeat also cancels transfers when this account
             # is unchecked, even when the caller did not supply a stop event.
@@ -194,9 +251,9 @@ async def download_once(pool,provider,root,transfer=debrid_transfer.download,sto
                 if not await debrid_jobs.download_progress(conn,info_hash,provider_id,completed): return 'stale'
         path='tgarr/debrid-'+info_hash+'/' + (files[0]['path'] if len(files)==1 else '')
         return await finish(path)
-    except Exception:
+    except Exception as error:
         # Temporary links, response data and credentials must never enter logs.
-        return await finish()
+        return await finish(why=type(error).__name__)
     finally:
         beat.cancel()
         try: await beat

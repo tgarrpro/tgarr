@@ -49,6 +49,10 @@ ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS directory_version BIGINT NOT
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS health_generation BIGINT NOT NULL DEFAULT -1;
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT 'sfw';
 ALTER TABLE bot_index_bots ADD COLUMN IF NOT EXISTS verification_scope TEXT NOT NULL DEFAULT 'central';
+CREATE TABLE IF NOT EXISTS bot_index_unsubscribed (
+    account_id BIGINT NOT NULL, bot_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(account_id,bot_id)
+);
 CREATE TABLE IF NOT EXISTS bot_index_bot_aliases (
     alias TEXT PRIMARY KEY,
     bot_id BIGINT NOT NULL REFERENCES bot_index_bots(bot_id) ON DELETE CASCADE

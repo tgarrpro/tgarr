@@ -24,7 +24,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
   provider=tb.TorBox('token-secret',opener)
   self.assertEqual(await provider.add_magnet('magnet:?xt=urn:btih:'+h),'5')
-  self.assertEqual(requests[0].get_header('User-agent'),'tgarr/0.5.20')
+  self.assertEqual(requests[0].get_header('User-agent'),'tgarr/0.5.21')
   self.assertIn(b'name="seed"\r\n\r\n3\r\n',requests[0].data)
   self.assertNotIn('token-secret',requests[0].full_url)
   manifest=debrid_manifest.parse_info(await provider.info('5',h),'5',h)
@@ -42,6 +42,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   self.assertIn(b'Content-Type: application/x-bittorrent',requests[0].data)
   self.assertIn(value,requests[0].data)
   with self.assertRaises(ProviderError): tb.TorBox._added({'torrent_id':7,'hash':'b'*40},h)
+  # every download slot in use: TorBox queues the torrent and names no torrent yet
+  with self.assertRaises(ProviderError) as queued: tb.TorBox._added({'hash':h,'queued_id':31,'auth_id':'x'},h)
+  self.assertEqual((queued.exception.status,queued.exception.code),(None,'QUEUED'))
+
+ async def test_remove_and_progress(self):
+  h='a'*40; requests=[]
+  replies=[{'success':True,'data':None},{'success':False,'error':'ITEM_NOT_FOUND','data':None},{'success':False,'error':'DATABASE_ERROR','data':None},
+           {'success':True,'data':{'id':5,'hash':h,'name':'x','download_finished':False,'download_present':False,'progress':0.4786}}]
+  def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
+  client=tb.TorBox('token-secret',opener)
+  await client.remove('5')
+  self.assertTrue(requests[0].full_url.endswith('/torrents/controltorrent'))
+  self.assertEqual(json.loads(requests[0].data),{'torrent_id':5,'operation':'delete'})
+  await client.remove('5')                                # already gone is gone
+  with self.assertRaises(ProviderError): await client.remove('5')
+  info=await client.info('5',h)
+  self.assertEqual(debrid_manifest.parse_info(info,'5',h)['progress'],47.86)
+
+ async def test_queue_list_and_stated_limits(self):
+  h='a'*40; requests=[]
+  replies=[{'success':True,'data':[{'id':31,'hash':h.upper(),'name':'x','type':'torrent'},{'id':32,'hash':'not a hash'}]},
+           {'success':True,'data':None},{'success':False,'error':'COOLDOWN_LIMIT','data':None},{'success':False,'error':'DATABASE_ERROR','data':None}]
+  def opener(req,timeout): requests.append(req); return Response(replies.pop(0))
+  client=tb.TorBox('token-secret',opener)
+  self.assertEqual(await client.queued(),[h])
+  self.assertTrue(requests[0].full_url.startswith('https://api.torbox.app/v1/api/queued/getqueued?type=torrent'))
+  self.assertEqual(await client.queued(),[])
+  with self.assertRaises(ProviderError) as limit: await client.queued()
+  self.assertEqual(limit.exception.status,429)           # a stated limit is waited out, not guessed at
+  with self.assertRaises(ProviderError) as unknown: await client.queued()
+  self.assertIsNone(unknown.exception.status)
 
  async def test_incomplete_or_untrusted_metadata_is_rejected(self):
   h='a'*40
