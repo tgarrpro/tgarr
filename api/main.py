@@ -10755,9 +10755,11 @@ async def _usenet_scan_worker():
             day = time.strftime("%Y-%m-%d", time.gmtime())
             async with db_pool.acquire() as conn:
                 used = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_today'") or ""
+                iused = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_index_today'") or ""
                 rows = await conn.fetch("SELECT grp, next_article, live_next, back_next, enabled FROM usenet_progress")
             used_n = int(used.split(":")[1]) if used.startswith(day + ":") else 0
-            room = cfg["per_day"] - used_n
+            iused_n = int(iused.split(":")[1]) if iused.startswith(day + ":") else 0
+            room = cfg["per_day"] - used_n - _usenet_index_reserve(cfg, iused_n, time.gmtime().tm_hour)
             if room < 20000:
                 await asyncio.sleep(900)
                 continue
@@ -11277,6 +11279,18 @@ async def _usenet_durable_capability():
             ON CONFLICT(key) DO UPDATE SET value=$1,updated_at=now()""",
             str(now)+'|'+{True:'1',False:'0'}.get(supported,'?'))
     return supported
+
+
+def _usenet_index_reserve(cfg: dict, index_used: int, hour: int) -> int:
+    """Headers of today's allowance that this install's own reading leaves for the shared index.
+
+    Both read from one daily allowance, and the own reading is the faster one: it used the whole
+    day's allowance within hours, and the shared index, which may take up to half, got nothing.
+    A quarter is now kept for the shared index while it is switched on. What it has not taken
+    by 20:00 UTC goes back to the own reading, so nothing of the day is lost."""
+    if not cfg.get("index") or hour >= 20:
+        return 0
+    return max(0, int(cfg.get("per_day") or 0) // 4 - max(0, index_used))
 
 
 def _usenet_index_state(state: str) -> None:
