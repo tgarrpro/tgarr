@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS bot_media_bot_backoff (
  account_id BIGINT NOT NULL,bot_id BIGINT NOT NULL,consecutive_failures INTEGER NOT NULL DEFAULT 0,
  retry_after TIMESTAMPTZ NOT NULL DEFAULT now(),PRIMARY KEY(account_id,bot_id)
 );
+ALTER TABLE bot_media_bot_backoff ADD COLUMN IF NOT EXISTS note TEXT;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS chat_id BIGINT;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS sender_id BIGINT;
@@ -70,6 +71,16 @@ def _text(value,limit):
     try: value.encode('utf-8')
     except UnicodeError: return None
     return value[:limit] or None
+
+
+_GATE=re.compile('订阅|訂閱|关注|關注|加入|subscribe|join',re.I)
+
+
+def gate(trace):
+    """What the bot said when it answered a request with a demand instead of a file, or None."""
+    if len(trace)<2 or trace[-1]!='timeout' or not trace[-2].startswith('bot_answered_without_file '): return None
+    text=trace[-2].partition(' text=')[2].strip()
+    return text[:120] if text and _GATE.search(text) else None
 
 
 async def observe_late_reply(pool,account,message):
@@ -326,7 +337,16 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                 verification_retry_after=CASE WHEN $3 THEN now()+interval '5 minutes' ELSE
                   now()+make_interval(secs=>LEAST(604800,3600*power(2,LEAST(verification_attempts,7))::integer)) END
                 WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred)
-            if row['auto_index'] and not deferred:
+            asks=gate(trace)
+            if asks:
+                # The bot wants something of the person first (subscribe to a channel, as a rule).
+                # Asking it again for each link only spends requests: it is left alone for six
+                # hours, and what it said is kept to be shown beside the bot.
+                await conn.execute('''INSERT INTO bot_media_bot_backoff(account_id,bot_id,consecutive_failures,retry_after,note)
+                    VALUES($1,$2,1,now()+interval '6 hours',$3) ON CONFLICT(account_id,bot_id) DO UPDATE SET
+                      retry_after=now()+interval '6 hours',note=$3''',account,row['bot_id'],asks)
+                logging.getLogger('tgarr').info('[bot-media] the bot asks for something first and is left alone for 6 hours: %s',asks)
+            elif row['auto_index'] and not deferred:
                 await conn.execute('''INSERT INTO bot_media_bot_backoff(account_id,bot_id,consecutive_failures,retry_after)
                     VALUES($1,$2,1,now()) ON CONFLICT(account_id,bot_id) DO UPDATE SET
                       consecutive_failures=bot_media_bot_backoff.consecutive_failures+1,

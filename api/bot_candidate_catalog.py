@@ -64,7 +64,7 @@ async def _stage(pool,account,chosen):
     return created
 
 
-async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocked_regex):
+async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocked_regex,anime=None):
     """Offer the links named as episodes of exactly this series. Nothing is asked of the bot."""
     wanted=bot_link_title.key(bot_link_title.without_year(query))
     if len(wanted)<2: return 0
@@ -75,6 +75,8 @@ async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocke
         parsed=bot_link_title.parse(item['title'])
         if (not parsed or bot_link_title.key(parsed['series'])!=wanted or (season is not None and parsed['season']!=season)
                 or (episode is not None and parsed['episode']!=episode)): continue
+        # asked for as an anime series or as any other: the bot's own mark decides which work this is
+        if (anime is False and '动漫' in item['title']) or (anime is True and re.search('电视剧|国产剧',item['title'])): continue
         chosen.append((item,('tv',parsed['season'],parsed['episode'],None)))
     return await _stage(pool,account,chosen)
 

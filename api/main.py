@@ -9922,7 +9922,16 @@ async def _bot_dialogs(account_id, q, adult):
     hit = _BOT_DIALOGS.get(key)
     if hit and time.monotonic() - hit[0] < 300:
         return hit[1]
-    rows = await bot_catalog.list_dialogs(db_pool, account_id, q=q, adult_enabled=adult, adult_regex=ADULT_TITLE_RX)
+    rows = [dict(r) for r in await bot_catalog.list_dialogs(db_pool, account_id, q=q, adult_enabled=adult,
+                                                            adult_regex=ADULT_TITLE_RX)]
+    try:                                    # what a bot asked for before it gives files (the crawler keeps it)
+        async with db_pool.acquire() as conn:
+            asked = {r["bot_id"]: r["note"] for r in await conn.fetch(
+                "SELECT bot_id, note FROM bot_media_bot_backoff WHERE account_id = $1 AND note IS NOT NULL", account_id)}
+    except Exception:
+        asked = {}
+    for r in rows:
+        r["asks"] = asked.get(r["bot_id"])
     if len(_BOT_DIALOGS) > 64:
         _BOT_DIALOGS.clear()
     _BOT_DIALOGS[key] = (time.monotonic(), rows)
@@ -10188,6 +10197,8 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
         f'{html.escape(r["title"])}</div><div class="ls-sub">'
         + (f'<a href="https://t.me/{html.escape(r["username"], quote=True)}" target="_blank" rel="noopener">'
            f'@{html.escape(r["username"])}</a>' if r['username'] else '')
+        + (f'<span style="color:var(--warn,#c80)"> · {_t("The bot asks for this before it gives files; do it in Telegram:")} '
+           f'{html.escape(r["asks"])}</span>' if r.get("asks") else '')
         + '</div></div>'
         # what the bot can give is its links; a file counts as fetched once the bot has been asked for it
         + f'<div class="ls-num"><b>{_fmt_count(r["links"]) if r["links"] else "–"}</b></div>'
@@ -18986,13 +18997,15 @@ async def newznab_api(
                "AND bo.chat_id=br.verified_chat_id AND bo.sender_id=br.verified_sender_id "
                "AND bo.message_id=br.verified_message_id AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + "))")
     candidate_enabled=_bot_candidates_on() and bool(q) and t in ('tvsearch','movie')
+    _cats={c for c in (cat or '').split(',') if c.strip().isdigit()}
+    _anime=None if not _cats or t!='tvsearch' else (True if _cats<={'5070'} else False if '5070' not in _cats else None)
     if candidate_enabled and _me_id():
         # names in the bots' own language first: that is how their links are named
         names=sorted(_expand_inbound_query(q),key=lambda value:(not re.search(r'[\u3400-\u9fff]',value),len(value)))
         for variant in names[:4]:
             try:
                 _aud=('any' if _nz_nsfw else 'sfw',re.compile(ADULT_TITLE_RX,re.I),CSAM_RX)
-                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,*_aud) if t=='tvsearch'
+                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,*_aud,anime=_anime) if t=='tvsearch'
                                        else bot_candidate_catalog.stage_movie(db_pool,_me_id(),variant,*_aud),timeout=3)
             except Exception as error:
                 log.info('[bot-candidate-search] local preparation deferred: %s',type(error).__name__)
@@ -19003,6 +19016,11 @@ async def newznab_api(
         "AND cx.start_payload=br.start_payload AND cx.title=br.source_title AND cx.health<>'dead'))))")
     bot_where=["br.release_guid IS NOT NULL", "bb.verified", "bb.health='live'",
                '('+verified_bot+(' OR '+candidate_bot if candidate_enabled else '')+')']
+    # Sonarr asks for an anime series in category 5070 and for any other series without it. A
+    # link the bot marks as 动漫 is the animated work of that name, one marked 电视剧 the drama:
+    # "三国演义 2 动漫" is not episode 2 of the 1994 series.
+    if _anime is False: bot_where.append("br.source_title !~ '动漫'")
+    if _anime is True: bot_where.append("br.source_title !~ '电视剧|国产剧'")
     params.append(_me_id() or 0); bot_where.append(f'br.account_id=${len(params)}')
     if q:
         groups=[]

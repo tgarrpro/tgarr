@@ -55,6 +55,7 @@ T = {
     "That did not work.": ("没有成功。", "沒有成功。", "No ha funcionado.", "Cela n'a pas fonctionné.", "Das hat nicht geklappt.", "Não deu certo.", "Не получилось.", "うまくいきませんでした。", "되지 않았습니다.", "זה לא הצליח.", "لم ينجح ذلك."),
     # words that more than one page uses
     "Films": ("电影", "電影", "Películas", "Films", "Filme", "Filmes", "Фильмы", "映画", "영화", "סרטים", "الأفلام"),
+    "The bot asks for this before it gives files; do it in Telegram:": ("机器人要求先完成这一步才发文件，请在 Telegram 里操作：", "機器人要求先完成這一步才傳檔案，請在 Telegram 裡操作：", "El bot pide esto antes de dar archivos; hazlo en Telegram:", "Le bot demande ceci avant de donner des fichiers ; faites-le dans Telegram :", "Der Bot verlangt das, bevor er Dateien gibt; erledige es in Telegram:", "O bot pede isto antes de dar ficheiros; faça-o no Telegram:", "Бот просит это, прежде чем выдавать файлы; сделайте это в Telegram:", "ボットはファイルを渡す前にこれを求めています。Telegram で行ってください：", "봇이 파일을 주기 전에 이것을 요구합니다. Telegram에서 하세요:", "הבוט מבקש זאת לפני שהוא נותן קבצים; עשו זאת בטלגרם:", "يطلب البوت هذا قبل أن يعطي الملفات؛ افعل ذلك في تيليجرام:"),
     "Links": ("链接", "連結", "Enlaces", "Liens", "Links", "Links", "Ссылки", "リンク", "링크", "קישורים", "الروابط"),
     "Files": ("文件", "檔案", "Archivos", "Fichiers", "Dateien", "Arquivos", "Файлы", "ファイル", "파일", "קבצים", "الملفات"),
     "joined": ("已加入", "已加入", "unido", "membre", "beigetreten", "participando", "вы участник", "参加中", "참여 중", "חבר בערוץ", "منضم"),
