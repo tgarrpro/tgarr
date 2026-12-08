@@ -11316,6 +11316,7 @@ async def _usenet_index_worker():
     logu = logging.getLogger("tgarr")
     await asyncio.sleep(40)
     failed = {}                                    # window id -> when reading it last failed
+    too_big = {}                                   # window id -> headers it would take; told to the registry once
 
     async def tidy():
         # beside the reading, never in front of it; does nothing unless the rules have changed
@@ -11392,8 +11393,12 @@ async def _usenet_index_worker():
             # only the groups this install reads for itself (QA #27: windows came in groups the operator never
             # chose, adult ones among them, on the operator's account) - asked for, and checked again
             own = {g for g in USENET_GROUPS if mine.get(g, True)}
+            # A window is priced by its mode, and what it really takes is known only here. One that takes more
+            # than today's share was held for two days and handed out again, and nothing else was read (0.5.22:
+            # no install had handed in a window for five days). It is given back with what it would take.
             wins = await asyncio.to_thread(usenet_client.lease, UPDATE_REGISTRY_URL, uuid_, TGARR_VERSION, cfg["host"], None,
-                                           budget, sorted(own))
+                                           budget, sorted(own), dict(too_big))
+            too_big.clear()
             wins = [x for x in wins if x.get("grp") in own]
             # With the durable protocol a grant is required; an older registry hands out none.
             wins = usenet_outbox.eligible(wins, durable)
@@ -11420,7 +11425,8 @@ async def _usenet_index_worker():
                 # more than today's share: not read (the lease runs out and the window goes to someone else)
                 _usenet_index_state(f"a window of {res['need']:,} headers is more than today's share ({budget:,})")
                 failed[w["id"]] = time.time()
-                await asyncio.sleep(600)
+                too_big[w["id"]] = int(res["need"])
+                await asyncio.sleep(60)
                 continue
             n_read = int(res["stats"].get("headers") or 0)
             async with db_pool.acquire() as conn:

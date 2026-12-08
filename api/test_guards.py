@@ -83,6 +83,8 @@ ok('"photo/")' in src, "photo/ is a saved-file folder")
 iw = src[src.index("async def _usenet_index_worker("):]
 ok("cfg[\"per_day\"] // 2 - iused_n" in iw and "usenet_index_today" in iw, "the shared index has half the daily allowance at most")
 ok('wins = [x for x in wins if x.get("grp") in own]' in iw, "only the operator's own groups are read for the shared index")
+ok('too_big[w["id"]] = int(res["need"])' in iw and "sorted(own), dict(too_big))" in iw and "too_big.clear()" in iw,
+   "a window larger than today's share is given back with what it would take")
 
 # --- review of 0.5.17 --------------------------------------------------------------------------------------------
 ok(src.count('await _usenet_count(conn, "usenet_today", day, n)') == 1 and 'for key in ("usenet_today", "usenet_index_today")' in src,

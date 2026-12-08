@@ -20,6 +20,14 @@ class Tests(unittest.TestCase):
   with patch('urllib.request.urlopen',side_effect=open_):
    result=usenet_client._call('https://example.invalid','/test',body={'a':1})
   self.assertTrue(result['ok']);self.assertEqual(json.loads(gzip.decompress(requests[0].data)),{'a':1})
+ def test_a_window_too_large_is_handed_back_with_what_it_would_take(self):
+  sent=[]
+  def call(base,path,body=None,**kw): sent.append((path,body)); return {'windows':[]}
+  with patch.object(usenet_client,'_call',call):
+   usenet_client.lease('https://example.invalid','u','0.5.23','news.example',None,500000,['alt.binaries.x'])
+   usenet_client.lease('https://example.invalid','u','0.5.23','news.example',None,500000,['alt.binaries.x'],{63309:514863})
+  self.assertNotIn('too_big',sent[0][1])
+  self.assertEqual(sent[1][1]['too_big'],[{'id':63309,'need':514863}])
  def test_malformed_compression_and_nonobject_rejected(self):
   for reply in (Reply(b'not-gzip'),Reply(b'[]','')):
    with patch('urllib.request.urlopen',return_value=reply):

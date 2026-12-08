@@ -101,12 +101,17 @@ def post_wire(base: str,path: str,wire: bytes,timeout: int=180) -> dict:
     return result
 
 
-def lease(base: str, instance_uuid: str, version: str, host: str, oldest=None, budget_articles: int = 0, groups=None) -> list:
+def lease(base: str, instance_uuid: str, version: str, host: str, oldest=None, budget_articles: int = 0, groups=None,
+          too_big=None) -> list:
     """Windows to read for the shared index: within budget_articles headers, in `groups` only (the ones this
-    install reads for itself) - a registry from before 0.5.18 ignores both, and the install filters again."""
-    out = _call(base, "/api/v1/usenet/lease", {"instance_uuid": instance_uuid, "tgarr_version": version,
-                                               "provider_key": provider_key(host), "oldest": oldest,
-                                               "budget_articles": budget_articles, "groups": list(groups or [])})
+    install reads for itself) - a registry from before 0.5.18 ignores both, and the install filters again.
+    too_big: {window id: headers it would take} for windows this install holds and cannot read inside what it
+    may spend. The registry takes them back and offers others; an older registry ignores this."""
+    body = {"instance_uuid": instance_uuid, "tgarr_version": version, "provider_key": provider_key(host),
+            "oldest": oldest, "budget_articles": budget_articles, "groups": list(groups or [])}
+    if too_big:
+        body["too_big"] = [{"id": int(k), "need": int(v)} for k, v in list(too_big.items())[-40:]]
+    out = _call(base, "/api/v1/usenet/lease", body)
     return out.get("windows") or []
 
 
