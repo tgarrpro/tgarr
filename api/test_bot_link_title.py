@@ -13,6 +13,15 @@ class Tests(unittest.TestCase):
   for title,(series,season,episode) in cases.items():
    self.assertEqual(t.parse(title),{'series':series,'season':season,'episode':episode},title)
 
+ def test_a_mark_of_the_spoken_version_is_not_part_of_the_name(self):
+  cases={'大时代(粤语) 9':('大时代',1,9,'YUE'),'大时代（国语） 12':('大时代',1,12,'CMN'),'某剧【粤语版】 第3集':('某剧',1,3,'YUE'),
+         '某剧(普通话) 第二季 4':('某剧',2,4,'CMN'),'某剧 第二季(粵語) 4':('某剧',2,4,'YUE'),'大时代 9':('大时代',1,9,None),
+         '某剧(2019) 3':('某剧(2019)',1,3,None),'某剧(粤语入门) 3':('某剧(粤语入门)',1,3,None)}
+  for title,(series,season,episode,spoken) in cases.items():
+   self.assertEqual(t.parse(title),{'series':series,'season':season,'episode':episode},title)
+   self.assertEqual(t.language(title),spoken,title)
+  for title in ('(粤语) 9','东北往事之大时代 第1-4集','打更人怪谈(粤语)',None): self.assertIsNone(t.language(title),title)
+
  def test_what_is_not_one_episode(self):
   for title in ('东北往事之大时代 第1-4集','打更人怪谈','流浪地球 2019','《茜茜皇后 4 上》 其他剧 其它','7 12','三体 0',None,'x'*400):
    self.assertIsNone(t.parse(title),title)
