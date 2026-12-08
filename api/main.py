@@ -18843,7 +18843,7 @@ def _bot_spoken_version(offered,r):
     says which: YUE or CMN after the episode. Sonarr reads neither as a language, so a profile that
     wants English does not turn the release away, as it does one named "Cantonese"."""
     spoken=bot_link_title.language(r['name'] or '') if r['category']=='tv' else None
-    return re.sub(r'(\.S\d{2,}E\d{2,4})(?=\.|$)',rf'.{spoken}',offered,count=1) if spoken else offered
+    return re.sub(r'(\.S\d{2,}E\d{2,4})(?=\.|$)',rf'\1.{spoken}',offered,count=1) if spoken else offered
 
 
 def _bot_known_quality(r):
