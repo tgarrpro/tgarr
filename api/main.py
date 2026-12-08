@@ -18627,7 +18627,11 @@ def _expand_inbound_query(q: str) -> list:
     variants = {q}
     # Sonarr and Radarr send a title without its punctuation ("Three Body" for "Three-Body",
     # "Marvels Agents of SHIELD"): both sides are compared as words only.
-    words = lambda text: " ".join(re.sub(r"[^\w]+", " ", text.lower().replace("'", "").replace("’", "")).split())
+    # Sonarr also drops a leading "The": it asks for "Greed Of Man" when the series is
+    # "The Greed Of Man" (found 0.5.22: no bot link was ever offered for that series).
+    def words(text):
+        out = " ".join(re.sub(r"[^\w]+", " ", text.lower().replace("'", "").replace("’", "")).split())
+        return out[4:] if out.startswith("the ") and len(out) > 4 else out
     ql = words(q)
     # The canonical title must BE the query (optionally followed by a year).
     # Substring matching in either direction made short queries ("her", "up",
