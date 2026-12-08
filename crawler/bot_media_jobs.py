@@ -341,6 +341,10 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
             alternative=parser.parse_filename(row['source_title'])
             if alternative.get('type') in ('movie','tv'): parsed=alternative
             else: parsed=bot_media.tv_metadata(row['source_title']) or parsed
+        # bots name their files "22.mp4": the frame size Telegram reports for the video is what says
+        # how good the file is, and it is taken when the name says nothing
+        seen=parser.quality_from_dims(getattr(media,'width',None),getattr(media,'height',None))
+        if seen and not parsed.get('quality'): parsed=dict(parsed,quality=seen)
     async with pool.acquire() as conn, conn.transaction():
         if not media:
             # A local quota, FloodWait, or another active conversation is not

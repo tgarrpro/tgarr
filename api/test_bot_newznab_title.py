@@ -3,7 +3,7 @@ from pathlib import Path
 source_path=Path(os.environ.get('TGARR_TEST_API_MAIN','api_main.py'))
 if not source_path.exists() and 'TGARR_TEST_API_MAIN' not in os.environ:source_path=Path('main.py')
 source=source_path.read_text(encoding='utf8')
-nodes=[n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name in ('_bot_item_xml','_bot_offered_title')]
+nodes=[n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name in ('_bot_item_xml','_bot_offered_title','_bot_known_quality')]
 module=ast.Module(body=nodes,type_ignores=[]);ns={'html':html,'re':re,'bot_link_title':bot_link_title,'_rewrite_release_title_sync':lambda r:r['name'],'_category_id':lambda r:5000}
 exec(compile(module,'api_main.py','exec'),ns)
 class Tests(unittest.TestCase):
@@ -23,4 +23,13 @@ class Tests(unittest.TestCase):
   self.assertIn('三体.S01E13',ns['_bot_item_xml'](r,'http://local','key'))
   r=self.row();r.update(name='流浪地球',category='movie',season=None,episode=None,movie_year=2019)
   self.assertIn('<title>流浪地球.2019</title>',ns['_bot_item_xml'](r,'http://local','key'))
+ def test_a_fetched_file_is_offered_with_the_resolution_its_video_has(self):
+  r=self.row();r['quality']='720p'
+  self.assertIn('<title>三国演义.S01E07.720p.WEBRip-tgarr</title>',ns['_bot_item_xml'](r,'http://local','key'))
+  r=self.row();r.update(name='流浪地球',category='movie',season=None,episode=None,movie_year=2019,quality='1080p')
+  self.assertIn('<title>流浪地球.2019.1080p.WEBRip-tgarr</title>',ns['_bot_item_xml'](r,'http://local','key'))
+ def test_a_link_not_fetched_yet_claims_no_resolution(self):
+  for unknown in (None,'','HD'):
+   r=self.row();r['quality']=unknown
+   self.assertIn('<title>三国演义.S01E07</title>',ns['_bot_item_xml'](r,'http://local','key'))
 if __name__=='__main__':unittest.main()
