@@ -99,10 +99,13 @@ async def main():
     INSERT INTO bot_media_requests(account_id,bot_id,start_payload,source_title,state,auto_index,direct_origin)
     VALUES(1,7,'bare1','三国演义 58 电视剧','pending',true,true)""")
   bare_id=await c.fetchval("SELECT id FROM bot_media_requests WHERE start_payload='bare1'")
-  bare_media=NS(file_name='58.mp4',file_size=3,mime_type='video/mp4',file_unique_id='abcdefghijklmnop')
+  bare_media=NS(file_name='58.mp4',file_size=3,mime_type='video/mp4',file_unique_id='abcdefghijklmnop',width=704,height=534)
   async def resolve_bare(*args,**kwargs): return NS(id=90,video=bare_media,chat=NS(id=7),from_user=NS(id=7))
   assert await jobs.run_once(pool,None,None,1,resolve=resolve_bare)
   bare=await c.fetchrow('SELECT state,release_category,release_season,release_episode,download_state FROM bot_media_requests WHERE id=$1',bare_id)
+  # the file is called 58.mp4: the frame size Telegram reports is the only thing that says how good it is
+  assert await c.fetchval('SELECT release_quality FROM bot_media_requests WHERE id=$1',bare_id)=='480p'
+  assert await c.fetchval('SELECT release_quality FROM bot_media_requests WHERE id=$1',ident)=='1080p'
   assert (bare['state'],bare['release_category'],bare['release_season'],bare['release_episode'],bare['download_state'])==('ready','tv',1,58,None)
   await c.execute("INSERT INTO series_aliases(alias_text,canonical_title,kind) VALUES($1,'Romance of Three Kingdoms','tv')",'\u4e09\u56fd\u6f14\u4e49')
   assert await downloader._arr_filename(pool,1,bare_id,'58.mp4')=='Romance of Three Kingdoms.S01E58.mp4'

@@ -18822,13 +18822,22 @@ def _bot_offered_title(r):
         if (named and type(r['season']) is int and type(r['episode']) is int and r['season']>0 and r['episode']>0
                 and named['episode']==r['episode']):
             series=re.sub(r'\s+','.',named['series'])
-            offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"
+            offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"+_bot_known_quality(r)
     elif r['category']=='movie':
         name=bot_link_title.film(raw)
         try: year=r['movie_year']
         except (KeyError,IndexError): year=None
-        if name: offered=re.sub(r'\s+','.',name)+(f'.{int(year)}' if type(year) is int and 1900<=year<=2100 else '')
+        if name: offered=(re.sub(r'\s+','.',name)+(f'.{int(year)}' if type(year) is int and 1900<=year<=2100 else '')
+                          +_bot_known_quality(r))
     return offered
+
+
+def _bot_known_quality(r):
+    """The resolution of a file the bot has already handed over, as Sonarr and Radarr read it in a name.
+    A link that has not been fetched says nothing about its file, and nothing is claimed for it."""
+    try: quality=r['quality']
+    except (KeyError,IndexError): quality=None
+    return f'.{quality}.WEBRip-tgarr' if isinstance(quality,str) and re.fullmatch(r'\d{3,4}p',quality) else ''
 
 
 def _bot_candidates_on():
