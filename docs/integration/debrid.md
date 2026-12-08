@@ -54,7 +54,7 @@ When at least one Debrid provider is enabled, the **Downloads → Debrid** tab s
 
 ## Slots that stop moving
 
-Some providers allow only a few torrents at a time. A torrent without seeders would hold its slot for ever, so tgarr gives the slot back: a torrent that made no progress for 2 hours while another one of the same account waits (30 minutes when the provider itself reports it as stalled), or for 24 hours in any case, is removed at the provider and its job is marked failed. Jobs you delete in *arr are removed at the provider too. This works with TorBox and Real-Debrid.
+Some providers allow only a few torrents at a time. A torrent without seeders would hold its slot for ever, so tgarr gives the slot back: a torrent that made no progress for 2 hours while another one of the same account waits (30 minutes when the provider itself reports it as stalled), or for 24 hours in any case, is removed at the provider and its job is marked failed. This happens only when the provider answered within the last 20 minutes and still reports the same progress; a provider that does not answer is not taken as a stalled torrent. Jobs you delete in *arr are removed at the provider too. This works with TorBox and Real-Debrid.
 
 ## Books and music
 
