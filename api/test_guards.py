@@ -108,7 +108,7 @@ ok("WHEN EXCLUDED.art_server IS NOT NULL THEN EXCLUDED.art_lo ELSE usenet_cards.
 sb = src[src.index("def _usenet_scan_block("):src.index("async def _usenet_count(")]
 ok('mode == "back"' in sb and "newest = max(first, last - count + 1)" in sb and "USENET_START" not in sb, "the scan reads newest first, then backwards")
 ok('mode = "back" if (turns[grp] % 3 == 2 and back_at) else "live"' in src, "two live blocks to one backward block")
-ok("budget, sorted(own))" in src, "the lease asks for the operator's groups and within its budget")
+ok("budget, sorted(own), dict(too_big))" in src, "the lease asks for the operator's groups and within its budget")
 
 # --- 0.5.18 review ------------------------------------------------------------------------------------------
 st = src[src.index("async def _usenet_store("):src.index("def _nzb_sample_alive(")] if "def _nzb_sample_alive(" in src[src.index("async def _usenet_store("):] else src[src.index("async def _usenet_store("):src.index("async def _usenet_store(") + 3000]
