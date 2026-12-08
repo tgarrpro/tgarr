@@ -234,9 +234,12 @@ _MTPROTO_DAILY_MAX = {
     # Asking a bot for a file is an ordinary private message to a bot the account follows, not
     # one of the calls Telegram punishes: 48 a day made a series of 84 episodes take two days.
     # The pace (one a minute) and FloodWait still hold.
-    "bot_start": int(os.environ.get("TGARR_BOT_START_DAILY_MAX", "300")),
-    "bot_search": int(os.environ.get("TGARR_BOT_SEARCH_CHAT_DAILY_MAX", "12")),
-    "bot_callback": int(os.environ.get("TGARR_BOT_CALLBACK_DAILY_MAX", "60")),
+    # The same goes for a search typed to such a bot and for a press of one of its buttons:
+    # 2,000 a day each. At one a minute a day holds 1,440 file requests or searches, so for
+    # those two it is the pace that decides, not this number.
+    "bot_start": int(os.environ.get("TGARR_BOT_START_DAILY_MAX", "2000")),
+    "bot_search": int(os.environ.get("TGARR_BOT_SEARCH_CHAT_DAILY_MAX", "2000")),
+    "bot_callback": int(os.environ.get("TGARR_BOT_CALLBACK_DAILY_MAX", "2000")),
     # Cross-DC authorizations (auth.ExportAuthorization). With cached media
     # sessions a healthy day needs a handful; this is the backstop.
     "exportAuthorization": int(os.environ.get("TGARR_EXPORT_AUTH_DAILY_MAX", "40")),

@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS bot_target_daily (
  PRIMARY KEY(account_id,utc_day)
 );
 '''
-DAILY_MAX=20
+# Searches queued for the bots in a day. Sonarr's own searches and the person's count together,
+# and 20 was used up by Sonarr alone on an ordinary day. The pace of what is sent is kept elsewhere.
+DAILY_MAX=2000
 
 
 def valid_query(query):
