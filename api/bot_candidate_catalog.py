@@ -47,12 +47,14 @@ async def _stage(pool,account,chosen):
                       WHERE x.bot_id=$2 AND x.start_payload=$3 AND x.title=$4 AND x.health<>'dead')))
                   AND NOT EXISTS(SELECT 1 FROM bot_index_resources dead
                     WHERE dead.bot_id=$2 AND dead.start_payload=$3 AND dead.health='dead')
+                -- a file fetched by an earlier version may have no season or episode recorded: what the
+                -- title says fills such a gap, and nothing that is recorded is changed
                 ON CONFLICT(account_id,bot_id,start_payload) DO UPDATE SET
                   release_guid=COALESCE(bot_media_requests.release_guid,EXCLUDED.release_guid),
-                  release_category=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_category ELSE bot_media_requests.release_category END,
-                  release_season=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_season ELSE bot_media_requests.release_season END,
-                  release_episode=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_episode ELSE bot_media_requests.release_episode END,
-                  release_year=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_year ELSE bot_media_requests.release_year END
+                  release_category=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_category ELSE COALESCE(bot_media_requests.release_category,EXCLUDED.release_category) END,
+                  release_season=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_season ELSE COALESCE(bot_media_requests.release_season,EXCLUDED.release_season) END,
+                  release_episode=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_episode ELSE COALESCE(bot_media_requests.release_episode,EXCLUDED.release_episode) END,
+                  release_year=CASE WHEN bot_media_requests.file_unique_id IS NULL THEN EXCLUDED.release_year ELSE COALESCE(bot_media_requests.release_year,EXCLUDED.release_year) END
                 WHERE bot_media_requests.source_title=EXCLUDED.source_title
                   AND bot_media_requests.direct_origin=EXCLUDED.direct_origin
                   AND bot_media_requests.mirror_origin=EXCLUDED.mirror_origin
@@ -62,7 +64,7 @@ async def _stage(pool,account,chosen):
     return created
 
 
-async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocked_regex):
+async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocked_regex,anime=None):
     """Offer the links named as episodes of exactly this series. Nothing is asked of the bot."""
     wanted=bot_link_title.key(bot_link_title.without_year(query))
     if len(wanted)<2: return 0
@@ -73,6 +75,8 @@ async def stage_tv(pool,account,query,season,episode,audience,adult_regex,blocke
         parsed=bot_link_title.parse(item['title'])
         if (not parsed or bot_link_title.key(parsed['series'])!=wanted or (season is not None and parsed['season']!=season)
                 or (episode is not None and parsed['episode']!=episode)): continue
+        # asked for as an anime series or as any other: the bot's own mark decides which work this is
+        if (anime is False and '动漫' in item['title']) or (anime is True and re.search('电视剧|国产剧',item['title'])): continue
         chosen.append((item,('tv',parsed['season'],parsed['episode'],None)))
     return await _stage(pool,account,chosen)
 

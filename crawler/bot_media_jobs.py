@@ -1,5 +1,6 @@
 """Private, account-scoped on-demand bot media requests."""
 import asyncio
+import os
 import re
 import uuid
 import logging
@@ -56,6 +57,15 @@ CREATE TABLE IF NOT EXISTS bot_media_bot_backoff (
  account_id BIGINT NOT NULL,bot_id BIGINT NOT NULL,consecutive_failures INTEGER NOT NULL DEFAULT 0,
  retry_after TIMESTAMPTZ NOT NULL DEFAULT now(),PRIMARY KEY(account_id,bot_id)
 );
+ALTER TABLE bot_media_bot_backoff ADD COLUMN IF NOT EXISTS note TEXT;
+-- What bots answer when they do not simply send the file, counted for each bot and kind of
+-- answer. Kept on this machine only: it shows which behaviours are worth supporting next.
+CREATE TABLE IF NOT EXISTS bot_answer_kinds (
+ account_id BIGINT NOT NULL,bot_id BIGINT NOT NULL,kind TEXT NOT NULL,seen INTEGER NOT NULL DEFAULT 0,
+ messages INTEGER NOT NULL DEFAULT 0,buttons INTEGER NOT NULL DEFAULT 0,links INTEGER NOT NULL DEFAULT 0,
+ sample TEXT NOT NULL DEFAULT '',first_at TIMESTAMPTZ NOT NULL DEFAULT now(),last_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(account_id,bot_id,kind)
+);
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS chat_id BIGINT;
 ALTER TABLE bot_verified_media_outbox ADD COLUMN IF NOT EXISTS sender_id BIGINT;
@@ -70,6 +80,16 @@ def _text(value,limit):
     try: value.encode('utf-8')
     except UnicodeError: return None
     return value[:limit] or None
+
+
+_GATE=re.compile('订阅|訂閱|关注|關注|加入|subscribe|join',re.I)
+
+
+def gate(trace):
+    """What the bot said when it answered a request with a demand instead of a file, or None."""
+    if len(trace)<2 or trace[-1]!='timeout' or not trace[-2].startswith('bot_answered_without_file '): return None
+    text=trace[-2].partition(' text=')[2].strip()
+    return text[:120] if text and _GATE.search(text) else None
 
 
 async def observe_late_reply(pool,account,message):
@@ -275,11 +295,13 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
                          ({bot_direct_local.public_candidate_sql('r')} OR {bot_direct_local.candidate_sql('r',False)})''',account)
                 return False
             await conn.execute("UPDATE bot_media_requests SET state='running',updated_at=now() WHERE id=$1",row['id'])
-    trace=[]
+    trace=[]; shapes=[]
     try:
         args={'expected_title':row['source_title']}
         if resolve is bot_media.resolve:
             args['trace']=trace.append
+            args['auto_subscribe']=os.environ.get('TGARR_BOT_AUTO_SUBSCRIBE','1')!='0'
+            args['observe']=shapes.append
             args['background']=row['auto_index']
             if row['auto_index']:
                 args['timeout']=30
@@ -293,10 +315,20 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
     except Exception:
         message=None
     media=bot_media._media(message) if message else None
+    if shapes:
+        try:
+            shape=shapes[-1]
+            async with pool.acquire() as conn:
+                await conn.execute('''INSERT INTO bot_answer_kinds(account_id,bot_id,kind,seen,messages,buttons,links,sample)
+                    VALUES($1,$2,$3,1,$4,$5,$6,$7) ON CONFLICT(account_id,bot_id,kind) DO UPDATE SET seen=bot_answer_kinds.seen+1,
+                      messages=$4,buttons=$5,links=$6,sample=$7,last_at=now()''',account,row['bot_id'],shape['kind'],
+                    shape['messages'],shape['buttons'],shape['links'],shape['sample'])
+        except Exception: pass
     mid=getattr(message,'id',None) if message else None
     if type(mid) is not int or not 0<mid<2**31: media=None
     if not media and trace:
-        logging.getLogger('tgarr').info('[bot-media-verify] outcome=%s',trace[-1][:60])
+        logging.getLogger('tgarr').info('[bot-media-verify] outcome=%s%s',trace[-1][:60],
+            ' ('+trace[-2][:160]+')' if trace[-1]=='timeout' and len(trace)>1 else '')
     if media:
         file_name=_text(getattr(media,'file_name',None),500)
         file_size=getattr(media,'file_size',None)
@@ -315,17 +347,37 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
             # evidence that the bot failed. Keep the candidate for retry, but
             # do not let local deferrals poison this bot's failure counter.
             outcome=trace[-1] if trace else ''
+            # the bot asked to subscribe first and tgarr has just done so: the link is asked for again shortly
+            if outcome.startswith('subscribed '):
+                logging.getLogger('tgarr').info('[bot-media] the bot asked to subscribe first; %s, the link is asked for again in 5 minutes',outcome)
             deferred=(outcome in ('recent_outgoing','missing_outgoing_date','intervening_outgoing','awaiting_reply') or
+                      outcome.startswith('subscribed ') or
+                      # one request a minute goes to bots: a link whose turn has not come waited past
+                      # its five seconds here. That is this machine's own pace, not the bot failing.
+                      outcome.startswith('exception_TimeoutError') or
                       outcome.startswith('exception_DailyBudgetExhausted') or
                       outcome.startswith('exception_FloodWait'))
             await conn.execute('''UPDATE bot_media_requests r SET
                 state=CASE WHEN $3 AND r.download_persistent AND EXISTS(SELECT 1 FROM bot_arr_jobs j
                     WHERE j.request_id=r.id AND j.state='pending') THEN 'pending' ELSE 'skipped' END,updated_at=now(),
                 verification_attempts=verification_attempts+$2::integer,
-                verification_retry_after=CASE WHEN $3 THEN now()+interval '5 minutes' ELSE
+                verification_retry_after=CASE WHEN $4 THEN date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'+interval '1 day 1 minute'
+                  WHEN $3 THEN now()+interval '5 minutes' ELSE
                   now()+make_interval(secs=>LEAST(604800,3600*power(2,LEAST(verification_attempts,7))::integer)) END
-                WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred)
-            if row['auto_index'] and not deferred:
+                WHERE id=$1 AND state='running' ''',row['id'],0 if deferred else 1,deferred,
+                # today's requests to bots are used up: nothing can change before the day turns (UTC),
+                # and trying each waiting link every few minutes only filled the log
+                outcome=='exception_DailyBudgetExhausted')
+            asks=gate(trace)
+            if asks:
+                # The bot wants something of the person first (subscribe to a channel, as a rule).
+                # Asking it again for each link only spends requests: it is left alone for six
+                # hours, and what it said is kept to be shown beside the bot.
+                await conn.execute('''INSERT INTO bot_media_bot_backoff(account_id,bot_id,consecutive_failures,retry_after,note)
+                    VALUES($1,$2,1,now()+interval '6 hours',$3) ON CONFLICT(account_id,bot_id) DO UPDATE SET
+                      retry_after=now()+interval '6 hours',note=$3''',account,row['bot_id'],asks)
+                logging.getLogger('tgarr').info('[bot-media] the bot asks for something first and is left alone for 6 hours: %s',asks)
+            elif row['auto_index'] and not deferred:
                 await conn.execute('''INSERT INTO bot_media_bot_backoff(account_id,bot_id,consecutive_failures,retry_after)
                     VALUES($1,$2,1,now()) ON CONFLICT(account_id,bot_id) DO UPDATE SET
                       consecutive_failures=bot_media_bot_backoff.consecutive_failures+1,
@@ -385,12 +437,19 @@ async def run_once(pool,client,limited_call,account,resolve=bot_media.resolve):
 
 async def worker(pool,client,limited_call,account,log):
     async with pool.acquire() as conn:
+        import bot_probe
+        await conn.execute(bot_probe.SCHEMA)
         # Older versions may have queued automatic per-link validations.
         # Preserve those candidates but do not continue consuming bot starts.
         await conn.execute("UPDATE bot_media_requests SET state='skipped',updated_at=now() WHERE account_id=$1 AND auto_index AND state IN ('pending','running')",account)
         await conn.execute("UPDATE bot_media_requests SET state='pending',updated_at=now() WHERE account_id=$1 AND state='running'",account)
     while True:
         try:
+            try:                      # paces itself: one bot at most every ten minutes
+                import bot_probe
+                await bot_probe.probe_once(pool,client,limited_call,account,log)
+            except Exception as e:
+                log.info('[bot-probe] deferred: %s',type(e).__name__)
             if not await run_once(pool,client,limited_call,account): await asyncio.sleep(2)
         except Exception as e:
             log.info('[bot-media] request deferred: %s',str(e)[:160])

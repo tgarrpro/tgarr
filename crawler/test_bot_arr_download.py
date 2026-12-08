@@ -146,3 +146,63 @@ class TransferGuard(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertTrue(await run_once(Pool(),Client(),limited,1,root=root,transfer_guard=guard,transfer_empty=empty))
         self.assertEqual(calls,['guard','download',('empty',4)])
+
+    async def test_a_given_stream_is_used_instead_of_the_library_download(self):
+        calls=[]
+        media=SimpleNamespace(file_unique_id='unique')
+        message=SimpleNamespace(chat=SimpleNamespace(id=7),from_user=SimpleNamespace(id=7),video=media)
+        def conn_for(size,grabbed=False):
+            row=dict(id=3,bot_id=7,reply_message_id=4,file_unique_id='unique',file_name='a.mp4',file_size=size,
+                     download_persistent=grabbed,release_guid='11111111-2222-4333-8444-555555555555' if grabbed else None,
+                     start_payload='abc',source_title='x',username='bot')
+            class Conn:
+                def __init__(self): self.first=True
+                async def __aenter__(self): return self
+                async def __aexit__(self,*args): pass
+                def transaction(self): return self
+                async def fetchrow(self,*args):
+                    if self.first: self.first=False; return None
+                    return row
+                async def execute(self,sql,*args): calls.append(('execute',sql))
+                async def fetchval(self,sql,*args): calls.append(('saved',args[1] if len(args)>1 else None)); return 3
+            conn=Conn()
+            class Pool:
+                def acquire(self): return conn
+            return Pool()
+        class Client:
+            async def get_me(self): return SimpleNamespace(id=1)
+            async def get_messages(self,*args): return message
+            async def download_media(self,*args,**kwargs): raise AssertionError('the library download must not run')
+        async def limited(_name,fn,**kwargs): return await fn()
+        async def guard(found): raise AssertionError('no authorization for each file')
+        async def stream(msg,found):
+            self.assertIs(msg,message); self.assertIs(found,media)
+            yield b'abc'; yield b'de'
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(await run_once(conn_for(5),Client(),limited,1,root=root,transfer_guard=guard,stream=stream))
+            kept=[os.path.join(d,f) for d,_,fs in os.walk(root) for f in fs]
+            self.assertEqual(len(kept),1)
+            with open(kept[0],'rb') as f: self.assertEqual(f.read(),b'abcde')
+        self.assertFalse(any(kind=='execute' and "download_state='skipped'" in str(what) for kind,what in calls))
+        # nothing came (the authorization was refused inside): a grabbed link is put back, not failed
+        calls.clear()
+        async def nothing(msg,found):
+            return
+            yield b''
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(await run_once(conn_for(5,grabbed=True),Client(),limited,1,root=root,transfer_guard=guard,stream=nothing))
+        back=[i for i,(kind,what) in enumerate(calls) if kind=='execute' and "state='pending',bytes_done=0" in str(what)]
+        self.assertTrue(back)
+        self.assertFalse(any(kind=='execute' and "state='failed'" in str(what) for kind,what in calls[back[0]:]))
+
+
+class DownloadId(unittest.TestCase):
+    def test_a_link_grabbed_again_after_a_failure_has_a_new_id(self):
+        import bot_arr
+        guid='851683dc-a59e-4c91-94f3-37aa8375ae88'
+        self.assertEqual(bot_arr.download_id(guid),'tgarr-'+guid)          # as before, for the first grab
+        self.assertEqual(bot_arr.download_id(guid,2),'tgarr-'+guid+'-r2')
+        self.assertEqual(bot_arr.parse_download_id('tgarr-'+guid),(guid,0))
+        self.assertEqual(bot_arr.parse_download_id('tgarr-'+guid+'-r2'),(guid,2))
+        for bad in ('tgarr-'+guid+'-r0','tgarr-'+guid+'-r','tgarr-'+guid+'x','sab-'+guid,None,''):
+            self.assertIsNone(bot_arr.parse_download_id(bad))

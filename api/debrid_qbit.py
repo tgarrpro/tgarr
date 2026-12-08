@@ -214,7 +214,7 @@ def router(pool,settings,download_root):
         providers=[item[0] for item in bindings]; fingerprints=[item[1] for item in bindings]
         async with pool().acquire() as conn:
             rows=await conn.fetch('''SELECT info_hash,name,category,state,total_bytes,completed_bytes,content_path,created_at,finished_at,
-                    provider,account_fingerprint,provider_queued,awaiting_choice
+                    provider,account_fingerprint,provider_queued,awaiting_choice,provider_progress,provider_bytes
                 FROM debrid_jobs WHERE state<>'deleted' AND ($1::text IS NULL OR category=$1)
                   AND ($2::text[] IS NULL OR info_hash=ANY($2))
                   AND EXISTS(SELECT 1 FROM unnest($3::text[],$4::text[]) p(provider,fingerprint)

@@ -170,6 +170,14 @@ async def main():
   assert await jobs.claim_stalled(c,acct) is None                       # three hours, but nobody is waiting for the slot
   await jobs.enqueue(c,magnet='magnet:?xt=urn:btih:'+hw,binding=acct)
   assert (await jobs.claim(c,acct))['info_hash']==hw and await jobs.add_outcome(c,hw,'ambiguous',queued=True)
+  # forty minutes without moving is not yet given up, unless the provider itself calls it stalled
+  await c.execute("UPDATE debrid_jobs SET progress_at=now()-interval '40 minutes' WHERE info_hash=$1",hs)
+  assert await jobs.claim_stalled(c,acct) is None
+  await jobs.note_progress(c,hs,'STALLED',47.0,2000,True)
+  said=await jobs.claim_stalled(c,acct)
+  assert said['info_hash']==hs and await c.fetchval("SELECT provider_bytes FROM debrid_jobs WHERE info_hash=$1",hs)==2000
+  await c.execute("UPDATE debrid_jobs SET state='waiting',progress_at=now()-interval '3 hours' WHERE info_hash=$1",hs)
+  await jobs.note_progress(c,hs,'STALLED',47.0)                         # no longer called stalled; the long rule still holds
   assert await jobs.claim_stalled(c,('torbox','d'*64)) is None          # another account's queue is not this one's
   got=await jobs.claim_stalled(c,acct)
   assert (got['info_hash'],got['provider_id'],got['hours'])==(hs,'STALLED',3) and int(got['provider_progress'])==47

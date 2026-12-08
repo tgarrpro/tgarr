@@ -13,11 +13,26 @@ CREATE TABLE IF NOT EXISTS bot_arr_jobs (
 );
 ALTER TABLE bot_media_requests ADD COLUMN IF NOT EXISTS download_persistent BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE bot_media_requests ADD COLUMN IF NOT EXISTS verification_retry_after TIMESTAMPTZ;
+ALTER TABLE bot_arr_jobs ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 0;
 '''
 _GUID=re.compile(r'^[0-9a-f-]{36}$')
 
 
 async def ensure_schema(conn): await conn.execute(SCHEMA)
+
+
+def download_id(guid,attempt=0):
+    """The id Sonarr/Radarr know a grab by. A link grabbed again after it failed gets
+    a new one: Sonarr keeps "failed" against an id for as long as it runs, and a file that then
+    arrived under the same id was never imported (19 episodes waited until Sonarr was restarted)."""
+    return f'tgarr-{guid}' if not attempt else f'tgarr-{guid}-r{int(attempt)}'
+
+
+_DOWNLOAD_ID=re.compile(r'^tgarr-([0-9a-fA-F-]{36})(?:-r([1-9][0-9]{0,5}))?$')
+def parse_download_id(value):
+    """(guid, attempt) of an id made by download_id, or None."""
+    found=_DOWNLOAD_ID.fullmatch(value) if isinstance(value,str) else None
+    return (found.group(1),int(found.group(2) or 0)) if found else None
 
 
 async def enqueue(conn,account,request_id,guid,category,allow_unresolved=False):
@@ -63,6 +78,7 @@ async def enqueue(conn,account,request_id,guid,category,allow_unresolved=False):
             VALUES($1,$2,$3,$4) ON CONFLICT(request_id) DO UPDATE SET category=COALESCE(EXCLUDED.category,bot_arr_jobs.category),
             state=CASE WHEN bot_arr_jobs.state='downloading' THEN 'downloading' WHEN $5 THEN 'completed' ELSE 'pending' END,
             release_guid=EXCLUDED.release_guid,
+            attempt=bot_arr_jobs.attempt+CASE WHEN bot_arr_jobs.state='failed' THEN 1 ELSE 0 END,
             output_path=CASE WHEN $5 THEN bot_arr_jobs.output_path ELSE NULL END,
             hidden=false,requested_at=now()''',request_id,account,guid,category,completed)
         await conn.execute('''UPDATE bot_media_requests SET download_persistent=true,

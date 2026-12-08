@@ -534,7 +534,7 @@ import vision  # local module
 DB_DSN = os.environ["DB_DSN"]
 MEILI_URL = os.environ.get("MEILI_URL", "http://meili:7700")
 MEILI_KEY = os.environ.get("MEILI_MASTER_KEY", "")
-TGARR_VERSION = "0.5.21"
+TGARR_VERSION = "0.5.22"
 
 # /app/session/.revoked marker — written by crawler on AuthKeyUnregistered /
 # SessionRevoked / UserDeactivated, deleted by QR re-login success. While
@@ -9911,6 +9911,33 @@ async def api_set_audience(tg_chat_id: int, value: str = Form(...)):
     return {"status": "ok", "audience": value}
 
 
+_BOT_DIALOGS: dict = {}
+
+
+async def _bot_dialogs(account_id, q, adult):
+    """The account's bots with their counts, for the Channels page. Counting the links of a bot
+    that lists tens of thousands takes most of a second for each bot, and the numbers move
+    slowly: one count is kept for five minutes."""
+    key = (account_id, " ".join((q or "").lower().split()), bool(adult))
+    hit = _BOT_DIALOGS.get(key)
+    if hit and time.monotonic() - hit[0] < 300:
+        return hit[1]
+    rows = [dict(r) for r in await bot_catalog.list_dialogs(db_pool, account_id, q=q, adult_enabled=adult,
+                                                            adult_regex=ADULT_TITLE_RX)]
+    try:                                    # what a bot asked for before it gives files (the crawler keeps it)
+        async with db_pool.acquire() as conn:
+            asked = {r["bot_id"]: r["note"] for r in await conn.fetch(
+                "SELECT bot_id, note FROM bot_media_bot_backoff WHERE account_id = $1 AND note IS NOT NULL", account_id)}
+    except Exception:
+        asked = {}
+    for r in rows:
+        r["asks"] = asked.get(r["bot_id"])
+    if len(_BOT_DIALOGS) > 64:
+        _BOT_DIALOGS.clear()
+    _BOT_DIALOGS[key] = (time.monotonic(), rows)
+    return rows
+
+
 @app.get("/channels", response_class=HTMLResponse)
 async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = "films",
                         order: str = "", offset: int = 0, limit: int = 50,
@@ -10164,13 +10191,14 @@ async def page_channels(q: Optional[str] = None, show: str = "all", sort: str = 
     else:
         listing = (f'<div class="ls">{head}{"".join(_row(r) for r in page)}</div>'
                    + _page_nav("/channels", _cqs, page_offset, page_size, len(page), len(view)))
-    owned_bots = await bot_catalog.list_dialogs(db_pool, _me_id(), q=q, adult_enabled=nsfw_on,
-                                                adult_regex=ADULT_TITLE_RX) if show in ('all','joined','subscribed') else []
+    owned_bots = await _bot_dialogs(_me_id(), q, nsfw_on) if show in ('all','joined','subscribed') else []
     bot_rows_html = ''.join(
         f'<div class="ls-row">{_avatar(r["title"])}<div class="ls-main"><div class="ls-title">'
         f'{html.escape(r["title"])}</div><div class="ls-sub">'
         + (f'<a href="https://t.me/{html.escape(r["username"], quote=True)}" target="_blank" rel="noopener">'
            f'@{html.escape(r["username"])}</a>' if r['username'] else '')
+        + (f'<span style="color:var(--warn,#c80)"> · {_t("The bot asks for this before it gives files; do it in Telegram:")} '
+           f'{html.escape(r["asks"])}</span>' if r.get("asks") else '')
         + '</div></div>'
         # what the bot can give is its links; a file counts as fetched once the bot has been asked for it
         + f'<div class="ls-num"><b>{_fmt_count(r["links"]) if r["links"] else "–"}</b></div>'
@@ -10522,7 +10550,7 @@ async def page_discover(audience: str = "sfw", kind: str = "", q: Optional[str] 
         '    btn.disabled = true;'
         '    try {'
         '      const response = await fetch("/api/bots/" + encodeURIComponent(btn.dataset.id) + (following ? "/unsubscribe" : "/subscribe"), {method:"POST"});'
-        '      if (response.ok) { btn.dataset.following = following ? "0" : "1"; btn.textContent = following ? "+ [[@js:Follow]]" : "??? [[@js:Following]]"; btn.classList.toggle("pri", following); }'
+        '      if (response.ok) { btn.dataset.following = following ? "0" : "1"; btn.textContent = following ? "+ [[@js:Follow]]" : "[[@js:Following]]"; btn.classList.toggle("pri", following); }'
         '    } catch(e) {} finally { btn.disabled = false; }'
         '  };'
         '  window.tgDiscoverSubscribe = async function(btn) {'
@@ -10738,9 +10766,11 @@ async def _usenet_scan_worker():
             day = time.strftime("%Y-%m-%d", time.gmtime())
             async with db_pool.acquire() as conn:
                 used = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_today'") or ""
+                iused = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_index_today'") or ""
                 rows = await conn.fetch("SELECT grp, next_article, live_next, back_next, enabled FROM usenet_progress")
             used_n = int(used.split(":")[1]) if used.startswith(day + ":") else 0
-            room = cfg["per_day"] - used_n
+            iused_n = int(iused.split(":")[1]) if iused.startswith(day + ":") else 0
+            room = cfg["per_day"] - used_n - _usenet_index_reserve(cfg, iused_n, time.gmtime().tm_hour)
             if room < 20000:
                 await asyncio.sleep(900)
                 continue
@@ -11062,21 +11092,34 @@ _UN_SKETCH_COLS = ("id", "name", "kind", "size", "grp", "poster", "posted_from",
 
 
 async def _usenet_tidy() -> dict:
-    """Reconcile existing cards in short commits so startup DDL is not blocked.
+    """Put the kept cards in line with the rules, once for each set of rules.
 
-    Each batch uses the primary key rather than evaluating a regex while
-    holding a table-wide write transaction across the complete index.
-    Newly arriving cards are already screened at ingestion; a card inserted
-    behind the cursor is checked by the next periodic pass.
+    A card is screened when it arrives, so the whole index only has to be gone through again
+    when the rules themselves have changed. Going through it every hour, as before, took
+    longer than the hour once an index had a few million cards, and the shared-index reading
+    that waited behind it never ran. The pass works in short commits along the primary key,
+    remembers how far it got, and goes on from there after a restart.
     """
     R = usenet_rules
     out = {"labelled_adult": 0, "deleted": 0}
-    after = None
+    rules = hashlib.sha1(" # ".join((R.ADULT_NAME_SQL, R.ADULT_GROUP_SQL, R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL,
+                                       R.MINOR_SQL)).encode("utf-8", "replace")).hexdigest()[:16]
+    async def note(conn, where):
+        await conn.execute("""INSERT INTO config (key, value) VALUES ('usenet_tidy', $1)
+                              ON CONFLICT (key) DO UPDATE SET value = $1""", rules + "|" + where)
+    async with db_pool.acquire() as conn:
+        seen = await conn.fetchval("SELECT value FROM config WHERE key = 'usenet_tidy'") or ""
+    was, _, where = seen.partition("|")
+    if was == rules and where == "done":
+        return out
+    after = where[1:] if was == rules and where.startswith(">") else ""
+    pages = 0
     while True:
         async with db_pool.acquire() as conn:
             ids = [r["id"] for r in await conn.fetch(
-                "SELECT id FROM usenet_cards WHERE ($1::text IS NULL OR id>$1) ORDER BY id LIMIT 256", after)]
+                "SELECT id FROM usenet_cards WHERE id>$1 ORDER BY id LIMIT 2000", after)]
             if not ids:
+                await note(conn, "done")
                 break
             labelled = await conn.execute(
                 "UPDATE usenet_cards SET audience = 'nsfw' WHERE id=ANY($3::text[]) AND audience <> 'nsfw' AND (name ~* $1 OR grp ~* $2)",
@@ -11084,10 +11127,13 @@ async def _usenet_tidy() -> dict:
             gone = await conn.execute(
                 "DELETE FROM usenet_cards WHERE id=ANY($4::text[]) AND (name ~* $1 OR grp ~* $2 OR (audience = 'nsfw' AND name ~* $3))",
                 R.FORBIDDEN_SQL, R.GROUP_FORBIDDEN_SQL, R.MINOR_SQL, ids)
+            after = ids[-1]
+            pages += 1
+            if pages % 10 == 0:
+                await note(conn, ">" + after)
         out["labelled_adult"] += int(labelled.split()[-1])
         out["deleted"] += int(gone.split()[-1])
-        after = ids[-1]
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
     if out["labelled_adult"] or out["deleted"]:
         logging.getLogger("tgarr").info("[usenet] cards put in line with the rules: %s", out)
     return out
@@ -11246,23 +11292,47 @@ async def _usenet_durable_capability():
     return supported
 
 
+def _usenet_index_reserve(cfg: dict, index_used: int, hour: int) -> int:
+    """Headers of today's allowance that this install's own reading leaves for the shared index.
+
+    Both read from one daily allowance, and the own reading is the faster one: it used the whole
+    day's allowance within hours, and the shared index, which may take up to half, got nothing.
+    A quarter is now kept for the shared index while it is switched on. What it has not taken
+    by 20:00 UTC goes back to the own reading, so nothing of the day is lost."""
+    if not cfg.get("index") or hour >= 20:
+        return 0
+    return max(0, int(cfg.get("per_day") or 0) // 4 - max(0, index_used))
+
+
+def _usenet_index_state(state: str) -> None:
+    """What the shared-index reading is doing or waiting for. Each change is written to the log
+    once: before, a reading that never started left no trace at all."""
+    if _UN_INDEX.get("logged") != state:
+        logging.getLogger("tgarr").info("[usenet-index] %s", state)
+    _UN_INDEX["state"] = _UN_INDEX["logged"] = state
+
+
 async def _usenet_index_worker():
     logu = logging.getLogger("tgarr")
     await asyncio.sleep(40)
-    tidied = 0.0
     failed = {}                                    # window id -> when reading it last failed
+
+    async def tidy():
+        # beside the reading, never in front of it; does nothing unless the rules have changed
+        try:
+            began = time.time()
+            out = await _usenet_tidy()
+            if time.time() - began > 5:
+                logu.info("[usenet] kept cards gone through in %d s: %s", time.time() - began, out)
+        except Exception as e:
+            logu.warning("[usenet] tidy: %s", e)
+    _UN_INDEX["tidy"] = asyncio.create_task(tidy())
     while True:
         w = None
         try:
-            if time.time() - tidied > 3600:            # at start, and every hour: whatever way cards came in
-                tidied = time.time()
-                try:
-                    await _usenet_tidy()
-                except Exception as e:
-                    logu.warning("[usenet] tidy: %s", e)
             cfg = await _usenet_cfg(fresh=True)
             if not (cfg.get("index") and cfg.get("enabled") and cfg.get("host")):
-                _UN_INDEX["state"] = "off"
+                _usenet_index_state("off")
                 await asyncio.sleep(120)
                 continue
             import usenet_outbox
@@ -11277,29 +11347,31 @@ async def _usenet_index_worker():
             async with db_pool.acquire() as conn:
                 queued=await conn.fetchval('SELECT EXISTS(SELECT 1 FROM usenet_report_outbox)')
             if queued or outcome in ('budget','retry','stale'):
+                _usenet_index_state("reports are waiting to be sent (%s)" % (outcome or "queued"))
                 await asyncio.sleep(900)
                 continue
             # A staged chunk must fit even if this installation deliberately
             # sets a very small daily upload allowance.
             if upload_limit//4 < 4096:
+                _usenet_index_state("the daily upload allowance is too small for a report")
                 await asyncio.sleep(21600)
                 continue
             # A registry from before the durable protocol still takes whole-window reports, as it did
             # for 0.5.19: the shared index goes on with those, inside the same daily share.
             durable = await _usenet_durable_capability()
             if durable is None:
-                _UN_INDEX["state"] = "waiting for the registry"
+                _usenet_index_state("waiting for the registry")
                 await asyncio.sleep(3600)
                 continue
             if not durable:
                 async with db_pool.acquire() as conn:
                     room = await usenet_outbox.legacy_room(conn, upload_limit)
                 if room < usenet_outbox.LEGACY_FLOOR:
-                    _UN_INDEX["state"] = "today's share of the upload allowance is used"
+                    _usenet_index_state("today's share of the upload allowance is used")
                     await asyncio.sleep(1800)
                     continue
             if not await _usenet_ready():
-                _UN_INDEX["state"] = "the news server is not answering"
+                _usenet_index_state("the news server is not answering")
                 await asyncio.sleep(300)
                 continue
             # one daily allowance for everything that reads headers from the operator's provider; the shared index
@@ -11313,7 +11385,7 @@ async def _usenet_index_worker():
             iused_n = int(iused.split(":")[1]) if iused.startswith(day + ":") else 0
             budget = min(cfg["per_day"] - used_n, cfg["per_day"] // 2 - iused_n)
             if budget < 100_000:
-                _UN_INDEX["state"] = "today's share of the header allowance is used"
+                _usenet_index_state("today's share of the header allowance is used")
                 await asyncio.sleep(1800)
                 continue
             uuid_ = await _instance_uuid()
@@ -11330,14 +11402,14 @@ async def _usenet_index_worker():
             # again every ten minutes and nothing else was ever read.
             wins = [x for x in wins if time.time() - failed.get(x["id"], 0) > 6 * 3600]
             if not wins:
-                _UN_INDEX["state"] = "nothing to do right now"
+                _usenet_index_state("nothing to do right now")
                 await asyncio.sleep(1800)
                 continue
             w = wins[0]
             if usenet_rules.group_never(w["grp"]):
                 # tgarr.me does not hand such a group out; should one arrive all the same,
                 # it is not read (the lease runs out)
-                _UN_INDEX["state"] = "was handed a group that is not read; waiting"
+                _usenet_index_state("was handed a group that is not read; waiting")
                 await asyncio.sleep(3600)
                 continue
             _UN_INDEX.update(state="reading", window={k:v for k,v in w.items() if k!="report_grant"}, at=time.time())
@@ -11346,7 +11418,7 @@ async def _usenet_index_worker():
             res = await asyncio.to_thread(_usenet_index_window, cfg, w, budget)
             if res.get("skip"):
                 # more than today's share: not read (the lease runs out and the window goes to someone else)
-                _UN_INDEX["state"] = f"a window of {res['need']:,} headers is more than today's share ({budget:,})"
+                _usenet_index_state(f"a window of {res['need']:,} headers is more than today's share ({budget:,})")
                 failed[w["id"]] = time.time()
                 await asyncio.sleep(600)
                 continue
@@ -11385,7 +11457,7 @@ async def _usenet_index_worker():
             logu.info("[usenet-index] window %s indexed locally; %d report chunks queued",w['id'],len(wires))
             await asyncio.sleep(1)
         except Exception as e:
-            _UN_INDEX["state"] = f"waiting after a problem: {type(e).__name__}: {str(e)[:120]}"
+            _usenet_index_state(f"waiting after a problem: {type(e).__name__}: {str(e)[:120]}")
             logu.warning("[usenet-index] %s: %s", type(e).__name__, str(e)[:200])
             if w is not None:
                 if len(failed) > 500:
@@ -18553,13 +18625,16 @@ def _expand_inbound_query(q: str) -> list:
     """Inbound: Sonarr searches 'A Bite of China'. Return all alias variants
     so SQL ILIKE matches Chinese releases too. Always includes the original."""
     variants = {q}
-    ql = " ".join(q.lower().split())
+    # Sonarr and Radarr send a title without its punctuation ("Three Body" for "Three-Body",
+    # "Marvels Agents of SHIELD"): both sides are compared as words only.
+    words = lambda text: " ".join(re.sub(r"[^\w]+", " ", text.lower().replace("'", "").replace("’", "")).split())
+    ql = words(q)
     # The canonical title must BE the query (optionally followed by a year).
     # Substring matching in either direction made short queries ("her", "up",
     # "it") pull in the aliases of every title containing those letters.
     ql_noyear = re.sub(r"\s+(19|20)\d{2}$", "", ql)
     for alias_text, canonical, _s, _k in _series_aliases_cache:
-        cl = " ".join(canonical.lower().split())
+        cl = words(canonical)
         if cl == ql or cl == ql_noyear:
             variants.add(alias_text)
     return list(variants)
@@ -18922,13 +18997,15 @@ async def newznab_api(
                "AND bo.chat_id=br.verified_chat_id AND bo.sender_id=br.verified_sender_id "
                "AND bo.message_id=br.verified_message_id AND bs.source_generation=br.verified_source_generation) OR " + bot_direct_local.eligible_sql('br') + "))")
     candidate_enabled=_bot_candidates_on() and bool(q) and t in ('tvsearch','movie')
+    _cats={c for c in (cat or '').split(',') if c.strip().isdigit()}
+    _anime=None if not _cats or t!='tvsearch' else (True if _cats<={'5070'} else False if '5070' not in _cats else None)
     if candidate_enabled and _me_id():
         # names in the bots' own language first: that is how their links are named
         names=sorted(_expand_inbound_query(q),key=lambda value:(not re.search(r'[\u3400-\u9fff]',value),len(value)))
         for variant in names[:4]:
             try:
                 _aud=('any' if _nz_nsfw else 'sfw',re.compile(ADULT_TITLE_RX,re.I),CSAM_RX)
-                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,*_aud) if t=='tvsearch'
+                await asyncio.wait_for(bot_candidate_catalog.stage_tv(db_pool,_me_id(),variant,season,ep,*_aud,anime=_anime) if t=='tvsearch'
                                        else bot_candidate_catalog.stage_movie(db_pool,_me_id(),variant,*_aud),timeout=3)
             except Exception as error:
                 log.info('[bot-candidate-search] local preparation deferred: %s',type(error).__name__)
@@ -18939,6 +19016,11 @@ async def newznab_api(
         "AND cx.start_payload=br.start_payload AND cx.title=br.source_title AND cx.health<>'dead'))))")
     bot_where=["br.release_guid IS NOT NULL", "bb.verified", "bb.health='live'",
                '('+verified_bot+(' OR '+candidate_bot if candidate_enabled else '')+')']
+    # Sonarr asks for an anime series in category 5070 and for any other series without it. A
+    # link the bot marks as 动漫 is the animated work of that name, one marked 电视剧 the drama:
+    # "三国演义 2 动漫" is not episode 2 of the 1994 series.
+    if _anime is False: bot_where.append("br.source_title !~ '动漫'")
+    if _anime is True: bot_where.append("br.source_title !~ '电视剧|国产剧'")
     params.append(_me_id() or 0); bot_where.append(f'br.account_id=${len(params)}')
     if q:
         groups=[]
@@ -19181,7 +19263,7 @@ async def _sab_queue():
                FROM downloads d JOIN releases r ON r.id = d.release_id
                WHERE d.status IN ('pending','downloading')
                ORDER BY d.requested_at""")
-        bot_jobs = await conn.fetch('''SELECT j.state,j.category,j.release_guid,j.bytes_done,r.source_title,r.file_size,
+        bot_jobs = await conn.fetch('''SELECT j.state,j.category,j.release_guid,j.attempt,j.bytes_done,r.source_title,r.file_size,
                 r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
             FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
             WHERE j.account_id=$1 AND j.state IN ('pending','downloading') ORDER BY j.requested_at''',_me_id() or 0)
@@ -19222,7 +19304,7 @@ async def _sab_queue():
         size=r['file_size'] or 0; done=r['bytes_done'] or 0; left=max(0,size-done)
         offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
             'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
-        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'filename':offered,
+        slots.append({'nzo_id':bot_arr.download_id(r['release_guid'],r['attempt']),'filename':offered,
             'cat':r['category'] or 'tv','status':'Downloading' if r['state']=='downloading' else 'Queued',
             'mb':f'{size/1048576:.1f}','mbleft':f'{left/1048576:.1f}',
             'percentage':str(int(done*100/size) if size else 0),'size':f'{size/1048576:.1f} MB',
@@ -19273,7 +19355,7 @@ async def _sab_history():
                -- were never imported.
                ORDER BY h.finished_at DESC NULLS LAST, h.id DESC
                LIMIT 200""")
-        bot_jobs=await conn.fetch('''SELECT j.request_id,j.state,j.output_path,j.finished_at,j.release_guid,j.category,
+        bot_jobs=await conn.fetch('''SELECT j.request_id,j.state,j.output_path,j.finished_at,j.release_guid,j.attempt,j.category,
             r.source_title,r.file_size,r.release_category,r.release_season,r.release_episode,r.release_quality,r.release_year
             FROM bot_arr_jobs j JOIN bot_media_requests r ON r.id=j.request_id
             WHERE j.account_id=$1 AND j.state IN ('completed','failed') AND NOT j.hidden
@@ -19305,7 +19387,7 @@ async def _sab_history():
         size=r['file_size'] or 0
         offered=_bot_offered_title({'name':r['source_title'],'category':r['release_category'],
             'season':r['release_season'],'episode':r['release_episode'],'quality':r['release_quality'],'movie_year':r['release_year']})
-        slots.append({'nzo_id':f"tgarr-{r['release_guid']}",'name':offered,
+        slots.append({'nzo_id':bot_arr.download_id(r['release_guid'],r['attempt']),'name':offered,
             'category':r['category'] or 'tv','storage':os.path.dirname(r['output_path']) if r['output_path'] else '/downloads/tgarr',
             'status':'Completed' if r['state']=='completed' else 'Failed','size':f'{size/1048576:.1f} MB',
             'bytes':size,'completed':int(r['finished_at'].timestamp()) if r['finished_at'] else 0,
@@ -19333,7 +19415,10 @@ async def _sab_addurl(url: str, nzbname: Optional[str], cat: Optional[str]):
         async with db_pool.acquire() as conn:
             queued=await bot_arr.enqueue(conn,_me_id(),bot['id'],guid,sab_cat,
                                          allow_unresolved=bool(bot.get('candidate',False)))
-        if queued: return {"status": True, "nzo_ids": [f"tgarr-{guid}"]}
+        if queued:
+            async with db_pool.acquire() as conn:
+                attempt=await conn.fetchval('SELECT attempt FROM bot_arr_jobs WHERE request_id=$1',bot['id'])
+            return {"status": True, "nzo_ids": [bot_arr.download_id(guid,attempt or 0)]}
     async with db_pool.acquire() as conn:
         rel = await conn.fetchrow("SELECT id FROM releases WHERE guid = $1", guid) or await _archive_release(conn, guid)
         if not rel:
@@ -19357,31 +19442,38 @@ async def _sab_addurl(url: str, nzbname: Optional[str], cat: Optional[str]):
 
 async def _sab_history_delete(nzo_id: str):
     """Sonarr/Radarr clearing an item from the history: it is no longer listed. The file and the download row stay."""
-    if not nzo_id.startswith("tgarr-") or not _GUID_RX.fullmatch(nzo_id[6:]):
+    known = bot_arr.parse_download_id(nzo_id)
+    if not known or not _GUID_RX.fullmatch(known[0]):
         return {"status": False, "error": "bad nzo_id"}
+    guid, attempt = known
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE downloads SET sab_hidden = TRUE
-               WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
-                 AND status IN ('completed','failed')""", nzo_id[6:])
+        if not attempt:
+            await conn.execute(
+                """UPDATE downloads SET sab_hidden = TRUE
+                   WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
+                     AND status IN ('completed','failed')""", guid)
+        # only the grab this id names: Sonarr clears a failed grab after the link was grabbed again,
+        # and that must not hide the new one
         await conn.execute('''UPDATE bot_arr_jobs SET hidden=true WHERE release_guid=$1 AND account_id=$2
-                              AND state IN ('completed','failed')''',nzo_id[6:],_me_id() or 0)
+                              AND attempt=$3 AND state IN ('completed','failed')''',guid,_me_id() or 0,attempt)
     return {"status": True}
 
 
 async def _sab_delete(nzo_id: str):
-    if not nzo_id.startswith("tgarr-") or not _GUID_RX.fullmatch(nzo_id[6:]):
+    known = bot_arr.parse_download_id(nzo_id)
+    if not known or not _GUID_RX.fullmatch(known[0]):
         return {"status": False, "error": "bad nzo_id"}
-    guid = nzo_id[6:]
+    guid, attempt = known
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE downloads SET status='cancelled'
-               WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
-                 AND status IN ('pending','downloading')""", guid)
+        if not attempt:
+            await conn.execute(
+                """UPDATE downloads SET status='cancelled'
+                   WHERE release_id = (SELECT id FROM releases WHERE guid = $1)
+                     AND status IN ('pending','downloading')""", guid)
         async with conn.transaction():
             request_id=await conn.fetchval('''UPDATE bot_arr_jobs SET state='cancelled',finished_at=now()
-                WHERE release_guid=$1 AND account_id=$2 AND state IN ('pending','downloading') RETURNING request_id''',
-                guid,_me_id() or 0)
+                WHERE release_guid=$1 AND account_id=$2 AND attempt=$3 AND state IN ('pending','downloading') RETURNING request_id''',
+                guid,_me_id() or 0,attempt)
             if request_id:
                 await conn.execute('''UPDATE bot_media_requests SET download_persistent=false,download_state='skipped'
                     WHERE id=$1 AND account_id=$2''',request_id,_me_id() or 0)

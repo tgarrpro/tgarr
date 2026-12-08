@@ -18,6 +18,60 @@ _NUMBER_FILE=re.compile(r'^\s*0*(\d{1,4})\s*(?:\.[a-z0-9]{2,6})?\s*$',re.I)
 _SEASON=re.compile(r'(?:第\s*(\d{1,3})\s*季|s(\d{1,3})[ ._-]*e\d{1,4})',re.I)
 _BARE_TV=re.compile(r'^(?P<title>.+?)\s+(?P<episode>\d{1,3})\s+电视剧\s*$',re.I)
 QUIET_SECONDS=30
+# A bot that answers "subscribe to this channel first" names the channel on its buttons. tgarr
+# joins what the buttons name, a few at most, and asks again later. TGARR_BOT_AUTO_SUBSCRIBE=0
+# turns this off; the daily limit on joining is the crawler's own.
+GATE=re.compile('订阅|訂閱|关注|關注|加入|subscribe|join',re.I)
+GATE_JOINS=3
+_CHANNEL=re.compile(r'https?://(?:t|telegram)\.me/(\+[A-Za-z0-9_-]{10,40}|joinchat/[A-Za-z0-9_-]{10,40}|[A-Za-z][A-Za-z0-9_]{3,31})/?(?:\?.*)?$')
+
+
+_KINDS=(('subscribe_first',GATE),
+        ('verify_first',re.compile('验证|驗證|captcha|verify|人机|人機|验证码',re.I)),
+        ('daily_limit',re.compile('次数|次數|上限|已达|已達|明天|limit|tomorrow|too many|频繁|頻繁',re.I)),
+        ('advert_first',re.compile('广告|廣告|赞助|贊助|sponsor|advert',re.I)),
+        ('not_found',re.compile('不存在|失效|已删除|已刪除|找不到|not found|expired|invalid',re.I)))
+
+
+def answer_shape(messages,files=0):
+    """What kind of answer a bot gave in place of one file, read for its form only.
+
+    tgarr indexes Telegram files and nothing else: an answer that points outside Telegram (a
+    cloud drive, a web page) is counted as such and its links are never kept as resources."""
+    if files>1: return {'kind':'several_files','messages':files,'buttons':0,'links':0,'sample':''}
+    if not messages: return {'kind':'no_answer','messages':0,'buttons':0,'links':0,'sample':''}
+    text=' '.join(' '.join(str(getattr(m,'text',None) or getattr(m,'caption',None) or '').split()) for m in messages)
+    buttons=links=outside=0
+    for m in messages:
+        for row in getattr(getattr(m,'reply_markup',None),'inline_keyboard',None) or []:
+            for button in row or []:
+                url=str(getattr(button,'url',None) or '')
+                if url:
+                    links+=1
+                    if not re.match(r'https?://(?:t|telegram)\.me/',url): outside+=1
+                else: buttons+=1
+    if re.search(r'https?://(?!(?:t|telegram)\.me/)',text): outside+=1
+    kind=next((name for name,rule in _KINDS if rule.search(text)),None)
+    if kind is None: kind='outside_telegram' if outside else 'buttons_only' if buttons or links else 'text_only'
+    return {'kind':kind,'messages':len(messages),'buttons':buttons,'links':links,'sample':text[:120]}
+
+
+def gate_channels(message):
+    """The channels a "subscribe first" answer points to: usernames, or whole invite links."""
+    text=str(getattr(message,'text',None) or getattr(message,'caption',None) or '')
+    if not GATE.search(text): return []
+    found=[]
+    for row in getattr(getattr(message,'reply_markup',None),'inline_keyboard',None) or []:
+        for button in row or []:
+            match=_CHANNEL.match(str(getattr(button,'url',None) or ''))
+            if not match: continue
+            name=match.group(1)
+            if name.startswith(('+','joinchat/')): target='https://t.me/'+name
+            elif name.lower().endswith('bot'): continue            # another bot, not a channel
+            else: target=name
+            if target not in found: found.append(target)
+    return found[:GATE_JOINS]
+
 SETTLE_SECONDS=2
 BACKGROUND_IDENTITY_TTL=15*60
 _identity_cache={}
@@ -135,7 +189,7 @@ async def _start_link(client,bot,start):
 
 
 async def resolve(client,limited_call,account,bot,username,start,timeout=12,expected_title=None,trace=None,background=False,
-                  prior_request_id=None,on_sent=None):
+                  prior_request_id=None,on_sent=None,auto_subscribe=False,observe=None):
     """Resolve one bot reply; unthreaded correlation remains an inference."""
     if (type(account) is not int or not 0<account<2**63 or type(bot) is not int or not 0<bot<2**63
             or not isinstance(username,str) or not _NAME.fullmatch(username)
@@ -150,15 +204,17 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
         try:
             key=(id(client),account,bot,username)
             account_key=(id(client),account)
-            account_cached=background and _account_identity_cache.get(account_key,0)>time.monotonic()
+            # Who the session is and who the bot is do not change from one link to the next: asked
+            # for every link of a series, Telegram answered get_me with FloodWait. Both are now
+            # remembered for a quarter of an hour for grabbed links too, as for background checks.
+            account_cached=_account_identity_cache.get(account_key,0)>time.monotonic()
             if not account_cached:
                 mark('account')
                 me=await asyncio.wait_for(limited_call('get_me',client.get_me,wait=False,user=not background),timeout=5)
                 if getattr(me,'id',None)!=account: mark('account_mismatch'); return None
-                if background:
-                    if len(_account_identity_cache)>=128: _account_identity_cache.clear()
-                    _account_identity_cache[account_key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
-            cached=background and _identity_cache.get(key,0)>time.monotonic()
+                if len(_account_identity_cache)>=128: _account_identity_cache.clear()
+                _account_identity_cache[account_key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
+            cached=_identity_cache.get(key,0)>time.monotonic()
             if not cached:
                 mark('identity')
                 user=await asyncio.wait_for(limited_call('resolveUsername',lambda:client.get_users(username),
@@ -166,9 +222,8 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                 if getattr(user,'id',None)!=bot or getattr(user,'is_bot',None) is not True:
                     mark('identity_mismatch')
                     return None
-                if background:
-                    if len(_identity_cache)>=512: _identity_cache.clear()
-                    _identity_cache[key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
+                if len(_identity_cache)>=512: _identity_cache.clear()
+                _identity_cache[key]=time.monotonic()+BACKGROUND_IDENTITY_TTL
             async def history():
                 return await _recent_history(client,bot)
             recent=await asyncio.wait_for(limited_call('get_chat_history',history,wait=False,user=not background),timeout=5)
@@ -216,14 +271,18 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                     if time.time()-date.timestamp()<QUIET_SECONDS: mark('recent_outgoing'); return None
                     break
             mark('send')
+            # One request a minute goes to bots, and the day's count is taken before the wait for
+            # that turn. With five seconds here a grabbed link gave up before its turn came, and
+            # each try still counted: 74 of the day's requests went in twenty minutes for nothing.
+            # A grabbed link now waits for its turn; a background check keeps the short wait.
             request_id=await asyncio.wait_for(limited_call('bot_start',lambda:_start_link(client,bot,start),
-                                                         wait=False,user=not background),timeout=5)
+                                                         wait=False,user=not background),timeout=5 if background else 75)
             mark('sent')
             if type(request_id) is not int or request_id<=0: mark('invalid_sent_id'); return None
             if on_sent is not None:
                 await on_sent(request_id)
             deadline=time.monotonic()+timeout
-            candidate_id=None; candidate_since=None
+            candidate_id=None; candidate_since=None; said=[]
             while time.monotonic()<deadline:
                 try:
                     messages=await asyncio.wait_for(limited_call('get_chat_history',history,wait=False,user=not background),
@@ -237,7 +296,12 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                     and getattr(getattr(m,'chat',None),'id',None)==bot
                     and getattr(getattr(m,'from_user',None),'id',None)==bot
                     and _media(m) is not None]
-                if len(matches)>1: mark('multiple_videos'); return None
+                # what the bot sent instead of a file, to be named if no file comes
+                said=[m for m in messages if getattr(m,'id',0)>request_id
+                    and getattr(getattr(m,'from_user',None),'id',None)==bot and _media(m) is None]
+                if len(matches)>1:
+                    if observe is not None: observe(answer_shape([],files=len(matches)))
+                    mark('multiple_videos'); return None
                 if len(matches)==1:
                     message=matches[0]; reply=_reply_id(message)
                     if reply==request_id: mark('direct_match'); return message
@@ -253,8 +317,30 @@ async def resolve(client,limited_call,account,bot,username,start,timeout=12,expe
                 # without increasing the rate of history requests.
                 interval=2 if background else 1
                 await asyncio.sleep(min(interval,max(0,deadline-time.monotonic())))
+            if observe is not None: observe(answer_shape(said))
+            if said:
+                first=min(said,key=lambda m:getattr(m,'id',0))
+                text=' '.join(str(getattr(first,'text',None) or getattr(first,'caption',None) or '').split())[:60]
+                mark('bot_answered_without_file messages=%d buttons=%s text=%s'%(len(said),
+                     'yes' if getattr(first,'reply_markup',None) is not None else 'no',text))
+                wanted=[] if background or not auto_subscribe else [c for m in said for c in gate_channels(m)][:GATE_JOINS]
+                joined=0
+                for channel in wanted:
+                    try:
+                        await asyncio.wait_for(limited_call('join_chat',lambda channel=channel:client.join_chat(channel),
+                                                            wait=False,user=True),timeout=20)
+                        joined+=1
+                    except Exception as error:
+                        if 'ALREADY' in str(error).upper(): joined+=1; continue
+                        mark('join_failed_'+type(error).__name__); break
+                if wanted and joined==len(wanted):
+                    mark('subscribed channels=%d'%joined)
+                    return None
+            else: mark('bot_sent_nothing')
             mark('timeout')
         except Exception as error:
-            mark('exception_'+type(error).__name__)
+            # the limiter uses one error for "today's count is used up" and for "this call is
+            # paused for some seconds after a FloodWait": only the first lasts until the day turns
+            mark('exception_'+type(error).__name__+('_paused' if 'paused for' in str(error) else ''))
             return None
     return None

@@ -35,7 +35,7 @@ class TorBox:
     def _request(self,method,path,params=None,data=None,content_type=None):
         url=path if path.startswith('https://api.torbox.app/') else BASE+path
         if params: url+='?'+urllib.parse.urlencode(params)
-        headers={'Authorization':'Bearer '+self._token,'Accept':'application/json','User-Agent':'tgarr/0.5.21'}
+        headers={'Authorization':'Bearer '+self._token,'Accept':'application/json','User-Agent':'tgarr/0.5.22'}
         if content_type: headers['Content-Type']=content_type
         req=urllib.request.Request(url,data=data,headers=headers,method=method)
         try:
@@ -137,7 +137,9 @@ class TorBox:
         progress=row.get('progress')                     # 0..1 of TorBox's own download
         progress=round(progress*100,3) if type(progress) in (int,float) and 0<=progress<=1 else None
         return {'id':ident,'hash':expected_hash,'status':'downloaded' if finished else 'downloading',
-                'filename':row.get('name'),'files':files,'links':links,'progress':progress}
+                'filename':row.get('name'),'files':files,'links':links,'progress':progress,
+                # what TorBox says the whole download weighs, and whether it calls it stalled
+                'size':row.get('size'),'stalled':str(row.get('download_state') or '').lower().startswith('stalled')}
 
     async def remove(self,torrent_id):
         """Take the torrent off the account, giving its download slot back."""

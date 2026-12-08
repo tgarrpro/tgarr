@@ -29,7 +29,7 @@ class Media(unittest.IsolatedAsyncioTestCase):
         bot_media._identity_cache.clear()
         bot_media._account_identity_cache.clear()
 
-    async def test_background_reuses_verified_identity_but_manual_rechecks(self):
+    async def test_a_verified_identity_is_reused_for_a_quarter_of_an_hour(self):
         class CountingClient(Client):
             def __init__(self): super().__init__();self.me_calls=0;self.user_calls=0
             async def get_me(self): self.me_calls+=1;return await super().get_me()
@@ -41,8 +41,9 @@ class Media(unittest.IsolatedAsyncioTestCase):
         client.bot=43;client.messages=[reply(chat=43,sender=43)]
         self.assertIsNotNone(await bot_media.resolve(client,limited,1,43,'otherbot','payload',timeout=.05,background=True))
         self.assertEqual((client.me_calls,client.user_calls),(1,2))
+        # a grabbed link uses what is already known too: a whole series asked get_me into FloodWait
         self.assertIsNotNone(await bot_media.resolve(client,limited,1,43,'otherbot','payload',timeout=.05,background=False))
-        self.assertEqual((client.me_calls,client.user_calls),(2,3))
+        self.assertEqual((client.me_calls,client.user_calls),(1,2))
 
     def test_sotv_television_title_exposes_episode_without_guessing_movie_sequels(self):
         title='三国演义 58 电视剧'
@@ -186,6 +187,53 @@ class Media(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.1,expected_title='Series 第60集'))
         client.messages=[media,SimpleNamespace(id=102,from_user=SimpleNamespace(id=1),outgoing=True),sent]
         self.assertIsNone(await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.1,expected_title='Series 第60集'))
+
+
+class Gate(unittest.IsolatedAsyncioTestCase):
+    def answer(self,urls,text='⚠️观看影片，请先订阅频道'):
+        buttons=[[SimpleNamespace(url=u)] for u in urls]
+        return SimpleNamespace(id=101,chat=SimpleNamespace(id=42),from_user=SimpleNamespace(id=42),reply_to_message_id=None,
+            video=None,document=None,text=text,reply_markup=SimpleNamespace(inline_keyboard=buttons))
+
+    def test_channels_named_on_the_buttons(self):
+        got=bot_media.gate_channels(self.answer(['https://t.me/somechannel','https://t.me/+AbCdEfGhIjKl','https://t.me/otherbot',
+            'https://example.com/x','https://t.me/somechannel']))
+        self.assertEqual(got,['somechannel','https://t.me/+AbCdEfGhIjKl'])
+        self.assertEqual(bot_media.gate_channels(self.answer(['https://t.me/somechannel'],text='searching')),[])
+
+    def test_kinds_of_answer(self):
+        kind=lambda *m,**k:bot_media.answer_shape(list(m),**k)['kind']
+        self.assertEqual(kind(self.answer(['https://t.me/somechannel'])),'subscribe_first')
+        self.assertEqual(kind(self.answer([],text='今日次数已达上限，明天再来')),'daily_limit')
+        self.assertEqual(kind(self.answer([],text='请输入验证码')),'verify_first')
+        self.assertEqual(kind(self.answer([],text='资源在这里 https://pan.example.com/s/abc')),'outside_telegram')
+        self.assertEqual(kind(self.answer(['https://pan.example.com/s/abc'],text='点击下载')),'outside_telegram')
+        self.assertEqual(kind(self.answer(['https://t.me/x_channel'],text='点击观看')),'buttons_only')
+        self.assertEqual(kind(self.answer([],text='正在处理')),'text_only')
+        self.assertEqual(kind(),'no_answer'); self.assertEqual(kind(files=3),'several_files')
+        shape=bot_media.answer_shape([self.answer(['https://t.me/somechannel'])])
+        self.assertEqual((shape['messages'],shape['links'],shape['buttons']),(1,1,0))
+
+    async def test_subscribes_and_asks_again_later(self):
+        client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]
+        async def join(name): client.joined.append(name)
+        client.join_chat=join
+        names=[]
+        async def limited(name,call,**kw): names.append(name); return await call()
+        trace=[]
+        got=await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,trace=trace.append,auto_subscribe=True)
+        self.assertIsNone(got); self.assertEqual(client.joined,['somechannel'])
+        self.assertIn('join_chat',names); self.assertEqual(trace[-1],'subscribed channels=1')
+        seen=[]
+        client.messages=[self.answer(['https://t.me/somechannel'])]
+        await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,observe=seen.append)
+        self.assertEqual(seen[-1]['kind'],'subscribe_first')
+        # switched off, or a background check: nothing is joined, and the answer is only named
+        for extra in ({'auto_subscribe':False},{'auto_subscribe':True,'background':True}):
+            client=Client(); client.messages=[self.answer(['https://t.me/somechannel'])]; client.joined=[]; client.join_chat=join
+            trace=[]
+            await bot_media.resolve(client,limited,1,42,'examplebot','payload',timeout=.2,trace=trace.append,**extra)
+            self.assertEqual(client.joined,[]); self.assertEqual(trace[-1],'timeout')
 
 
 if __name__=='__main__': unittest.main()

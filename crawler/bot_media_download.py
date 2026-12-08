@@ -198,7 +198,7 @@ async def _use_cached_for_arr(pool,account,root):
 
 
 async def run_once(pool,client,limited_call,account,root='/downloads',resolve=bot_media.resolve,
-                   transfer_guard=None,transfer_empty=None):
+                   transfer_guard=None,transfer_empty=None,stream=None):
     if await _use_cached_for_arr(pool,account,root): return True
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -270,8 +270,21 @@ async def run_once(pool,client,limited_call,account,root='/downloads',resolve=bo
         async with pool.acquire() as conn:
             await conn.execute('''UPDATE bot_media_requests SET local_path=$2,download_updated_at=now()
                 WHERE id=$1 AND account_id=$3 AND download_state='downloading' ''',row['id'],os.path.relpath(path,base),account)
-        media_dc=await transfer_guard(bot_media._media(message)) if transfer_guard else 0
-        task=asyncio.create_task(limited_call('download_media',lambda:client.download_media(message,file_name=path),wait=False,user=True))
+        if stream:
+            # The library's own download authorizes itself anew on the file's data centre for every
+            # file, and that authorization is the scarcest call an account has (40 a day here): a
+            # series of 84 episodes stopped at 40. The stream given here reads over one session
+            # kept per data centre, authorized once, as channel downloads already do.
+            media_dc=0
+            async def fetch():
+                with open(path,'wb') as out:
+                    async for part in stream(message,bot_media._media(message)):
+                        await asyncio.to_thread(out.write,part)
+                return path
+            task=asyncio.create_task(fetch())
+        else:
+            media_dc=await transfer_guard(bot_media._media(message)) if transfer_guard else 0
+            task=asyncio.create_task(limited_call('download_media',lambda:client.download_media(message,file_name=path),wait=False,user=True))
         try:
             while True:
                 try:
@@ -308,6 +321,7 @@ async def run_once(pool,client,limited_call,account,root='/downloads',resolve=bo
             if media_dc and transfer_empty and os.path.getsize(path)==0:
                 await transfer_empty(media_dc)
                 raise TransferDeferred()
+            if stream and os.path.getsize(path)==0: raise TransferDeferred()     # nothing came: later, not failed
             raise ValueError('incomplete download')
         final=os.path.join(temp_dir,'media')
         os.replace(path,final); path=final
@@ -358,7 +372,7 @@ async def run_once(pool,client,limited_call,account,root='/downloads',resolve=bo
         return True
 
 
-async def worker(pool,client,limited_call,account,log,transfer_guard=None,transfer_empty=None):
+async def worker(pool,client,limited_call,account,log,transfer_guard=None,transfer_empty=None,stream=None):
     async with pool.acquire() as conn:
         interrupted=await conn.fetch("SELECT local_path FROM bot_media_requests WHERE account_id=$1 AND download_state='downloading'",account)
         for row in interrupted: _cleanup_working_path('/downloads',row['local_path'])
@@ -366,7 +380,7 @@ async def worker(pool,client,limited_call,account,log,transfer_guard=None,transf
     while True:
         try:
             if not await run_once(pool,client,limited_call,account,transfer_guard=transfer_guard,
-                                  transfer_empty=transfer_empty): await asyncio.sleep(2)
+                                  transfer_empty=transfer_empty,stream=stream): await asyncio.sleep(2)
         except Exception as e:
             log.info('[bot-media] download deferred: %s',str(e)[:160])
             await asyncio.sleep(30)

@@ -103,6 +103,19 @@ async def probe():
     assert any(s['nzo_id']=='tgarr-'+guid and s['status']=='Completed' and s['category']=='tv' for s in history['history']['slots'])
     await main._sab_history_delete('tgarr-'+guid)
     assert not any(s['nzo_id']=='tgarr-'+guid for s in (await main._sab_history())['history']['slots'])
+    # A grab that failed and is grabbed again is a new download to Sonarr: it keeps "failed"
+    # against the old id for as long as it runs and never imports what arrives under it.
+    async with main.db_pool.acquire() as c:
+        await c.execute("UPDATE bot_arr_jobs SET state='failed',output_path=NULL,hidden=false WHERE release_guid=$1",guid)
+    assert any(s['nzo_id']=='tgarr-'+guid and s['status']=='Failed' for s in (await main._sab_history())['history']['slots'])
+    again=await main._sab_addurl(guid,None,'tv')
+    assert again['status'] and again['nzo_ids']==['tgarr-'+guid+'-r1'],again
+    assert any(s['nzo_id']=='tgarr-'+guid+'-r1' for s in (await main._sab_queue())['queue']['slots'])
+    await main._sab_history_delete('tgarr-'+guid)            # Sonarr clearing the failed one
+    await main._sab_delete('tgarr-'+guid)
+    assert any(s['nzo_id']=='tgarr-'+guid+'-r1' for s in (await main._sab_queue())['queue']['slots'])
+    await main._sab_delete('tgarr-'+guid+'-r1')
+    assert not any(s['nzo_id'].startswith('tgarr-'+guid) for s in (await main._sab_queue())['queue']['slots'])
     print('PASS: bot video, releases, Newznab, NZB, SAB queue and cancellation',flush=True)
     await main.db_pool.close()
 

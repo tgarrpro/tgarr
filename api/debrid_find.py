@@ -7,6 +7,7 @@ shelf category (debrid_library), so a large pack still waits for its files to be
 Only books and music: films and series are Sonarr's and Radarr's.
 """
 import asyncio
+import html
 import re
 import secrets
 import time
@@ -75,7 +76,8 @@ def parse(body,feed):
     results=[]
     for item in root.iter('item'):
         attrs={a.get('name'):a.get('value') for a in item.iter(_ATTR)}
-        title=(item.findtext('title') or '').strip()[:500]
+        # some sites escape their titles twice
+        title=html.unescape((item.findtext('title') or '').strip())[:500]
         link=(item.findtext('link') or '').strip()
         enclosure=item.find('enclosure')
         if not link and enclosure is not None: link=(enclosure.get('url') or '').strip()

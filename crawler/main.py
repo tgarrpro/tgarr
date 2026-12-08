@@ -89,7 +89,7 @@ BACKFILL_LIMIT = int(os.environ.get("TG_BACKFILL_LIMIT", "5000"))
 PARSE_SCORE_MIN = float(os.environ.get("TG_PARSE_SCORE_MIN", "0.30"))
 DOWNLOAD_ROOT = os.environ.get("TG_DOWNLOAD_ROOT", "/downloads/tgarr")
 # Single source for the version this crawler reports to the registry.
-TGARR_VERSION = "0.5.21"
+TGARR_VERSION = "0.5.22"
 TGARR_UA = f"tgarr/{TGARR_VERSION} (+https://tgarr.me)"
 
 # ── adult (NSFW) classification ────────────────────────────────────────
@@ -231,7 +231,10 @@ _MTPROTO_DAILY_MAX = {
     "join_chat":       int(os.environ.get("TGARR_JOIN_DAILY_MAX", "12")),
     "resolveUsername": int(os.environ.get("TGARR_RESOLVE_DAILY_MAX", "200")),
     "search_messages": int(os.environ.get("TGARR_BOT_SEARCH_DAILY_MAX", "500")),
-    "bot_start": int(os.environ.get("TGARR_BOT_START_DAILY_MAX", "48")),
+    # Asking a bot for a file is an ordinary private message to a bot the account follows, not
+    # one of the calls Telegram punishes: 48 a day made a series of 84 episodes take two days.
+    # The pace (one a minute) and FloodWait still hold.
+    "bot_start": int(os.environ.get("TGARR_BOT_START_DAILY_MAX", "300")),
     "bot_search": int(os.environ.get("TGARR_BOT_SEARCH_CHAT_DAILY_MAX", "12")),
     "bot_callback": int(os.environ.get("TGARR_BOT_CALLBACK_DAILY_MAX", "60")),
     # Cross-DC authorizations (auth.ExportAuthorization). With cached media
@@ -2537,8 +2540,11 @@ async def backfill_all() -> None:
                    WHERE subscribed = FALSE
                      AND enabled = TRUE
                      AND tg_chat_id <> ALL($1::bigint[])
-                   RETURNING tg_chat_id, title""",
+                   RETURNING tg_chat_id, title, to_jsonb(channels)->>'local_root' AS local_root""",
                 ids_list)
+            # a shelf of the user's own files or of Usenet or Debrid downloads is no Telegram chat:
+            # it is never read from Telegram, and it is not a chat the account has left
+            stale = [s for s in stale if not s["local_root"]]
             rejoined = await conn.fetch(
                 """UPDATE channels SET enabled = TRUE
                    WHERE subscribed = FALSE
@@ -3358,7 +3364,8 @@ async def bot_media_report_worker() -> None:
 async def bot_media_download_worker() -> None:
     import bot_media_download
     await bot_media_download.worker(db_pool, app, _mtproto, CURRENT_USER_ID, log,
-                                    _pyrogram_transfer_guard, _pyrogram_transfer_empty)
+                                    _pyrogram_transfer_guard, _pyrogram_transfer_empty,
+                                    stream=_stream_media_fast)
 
 
 async def bot_known_identity_worker() -> None:
