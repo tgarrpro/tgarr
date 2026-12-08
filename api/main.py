@@ -18822,13 +18822,13 @@ def _bot_offered_title(r):
     # parser. Preserve configured aliases, otherwise supply a standard episode
     # name only when the verified metadata agrees with the source title.
     raw=r['name'] or ''
-    if offered!=raw: return offered
+    if offered!=raw: return _bot_spoken_version(offered,r)
     if r['category']=='tv':
         named=bot_link_title.parse(raw)
         if (named and type(r['season']) is int and type(r['episode']) is int and r['season']>0 and r['episode']>0
                 and named['episode']==r['episode']):
             series=re.sub(r'\s+','.',named['series'])
-            offered=f"{series}.S{r['season']:02d}E{r['episode']:02d}"+_bot_known_quality(r)
+            offered=_bot_spoken_version(f"{series}.S{r['season']:02d}E{r['episode']:02d}"+_bot_known_quality(r),r)
     elif r['category']=='movie':
         name=bot_link_title.film(raw)
         try: year=r['movie_year']
@@ -18836,6 +18836,14 @@ def _bot_offered_title(r):
         if name: offered=(re.sub(r'\s+','.',name)+(f'.{int(year)}' if type(year) is int and 1900<=year<=2100 else '')
                           +_bot_known_quality(r))
     return offered
+
+
+def _bot_spoken_version(offered,r):
+    """A bot may hold one series twice, in Cantonese and in Mandarin ("大时代(粤语) 9"). The name offered
+    says which: YUE or CMN after the episode. Sonarr reads neither as a language, so a profile that
+    wants English does not turn the release away, as it does one named "Cantonese"."""
+    spoken=bot_link_title.language(r['name'] or '') if r['category']=='tv' else None
+    return re.sub(r'(\.S\d{2,}E\d{2,4})(?=\.|$)',rf'\1.{spoken}',offered,count=1) if spoken else offered
 
 
 def _bot_known_quality(r):
