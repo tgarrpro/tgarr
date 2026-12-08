@@ -179,6 +179,10 @@ async def main():
   await c.execute("UPDATE debrid_jobs SET state='waiting',progress_at=now()-interval '3 hours' WHERE info_hash=$1",hs)
   await jobs.note_progress(c,hs,'STALLED',47.0)                         # no longer called stalled; the long rule still holds
   assert await jobs.claim_stalled(c,('torbox','d'*64)) is None          # another account's queue is not this one's
+  # the provider has not answered for an hour: its silence is not "no progress"
+  await c.execute("UPDATE debrid_jobs SET progress_seen_at=now()-interval '1 hour' WHERE info_hash=$1",hs)
+  assert await jobs.claim_stalled(c,acct) is None
+  await jobs.note_progress(c,hs,'STALLED',47.0)                         # it answers again, and says the same
   got=await jobs.claim_stalled(c,acct)
   assert (got['info_hash'],got['provider_id'],got['hours'])==(hs,'STALLED',3) and int(got['provider_progress'])==47
   assert await jobs.poll_outcome(c,hs,'STALLED','failed')=='failed'
