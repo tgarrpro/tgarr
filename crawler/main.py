@@ -5921,6 +5921,24 @@ async def registry_puller() -> None:
             await asyncio.sleep(600)
 
 
+# One word about this install's updater (none, pinned, away, present), written by the api
+# into config and sent with what is reported: the registry counts by cause the installs
+# that stay behind. None until the api has written it.
+_updater_word = None
+
+
+async def updater_word_worker():
+    global _updater_word
+    while True:
+        try:
+            async with db_pool.acquire() as conn:
+                word = await conn.fetchval("SELECT value FROM config WHERE key='updater_state'")
+            _updater_word = word if word in ("none", "pinned", "away", "present") else None
+        except Exception:
+            pass
+        await asyncio.sleep(600)
+
+
 async def contribute_to_registry() -> None:
     """Federation: push our eligible channels to registry.tgarr.me periodically.
 
@@ -6028,6 +6046,7 @@ async def contribute_to_registry() -> None:
             payload = {
                 "instance_uuid": uuid_val,
                 "tgarr_version": TGARR_VERSION,
+                "updater": globals().get("_updater_word"),
                 "channels": [channel for channel, _ in due],
                 "seed_mentions": [{
                     "username": s["username"],
@@ -6369,6 +6388,7 @@ async def federation_validator() -> None:
                     payload = {
                         "instance_uuid": uuid_val,
                         "tgarr_version": TGARR_VERSION,
+                        "updater": globals().get("_updater_word"),
                         "channels": verified_alive,
                         # every candidate's outcome, so that a dead one is
                         # not handed to the next install again
@@ -7659,6 +7679,7 @@ async def contribute_resources_worker() -> None:
             payload = {
                 "instance_uuid": uuid_val,
                 "tgarr_version": TGARR_VERSION,
+                "updater": globals().get("_updater_word"),
                 "ack_format": "bitmap-v1",
                 "resources": [{
                     "file_unique_id": r["file_unique_id"],
@@ -8661,6 +8682,7 @@ async def main() -> None:
     asyncio.create_task(new_dialog_watcher())
     asyncio.create_task(dc_backfill_worker())
     asyncio.create_task(subscription_poller())
+    asyncio.create_task(updater_word_worker())
     asyncio.create_task(contribute_to_registry())
     asyncio.create_task(federation_validator())
     asyncio.create_task(registry_puller())

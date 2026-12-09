@@ -8,6 +8,7 @@ the private network the containers share, with a token both were given by the co
     configured()            was this install set up with an updater that can be asked?
     ask(timeout)            ask it; -> (state, what to tell the user)
     verdict(code, error)    the same decision, from what the request came to (pure)
+    presence(pinned)        one word for the registry: none, pinned, away or present
 
 States: 'asked' (it is working; the page waits for the new version), 'current' (it looked
 and there was nothing newer), 'none' (this install's compose file has no such updater),
@@ -70,6 +71,25 @@ def verdict(code=None, error: str = "") -> tuple:
         return "away", ("The updater is not running. In the folder that holds docker-compose.yml: "
                         f"`docker compose up -d` starts it; `{BY_HAND}` updates now.")
     return "failed", f"The updater could not be asked ({error or 'no answer'}). To update by hand: `{BY_HAND}`"
+
+
+STATES = ("none", "pinned", "away", "present")
+
+
+def presence(pinned: str = "") -> str:
+    """Where this install's updater stands, in one word - what the registry is told, so that
+    installs left behind can be counted by cause: 'pinned' (held at one version in .env),
+    'none' (a compose file with no updater that can be asked), 'away' (it is not running:
+    its name stands for nothing beside this container), 'present'. Nothing is sent to it."""
+    if pinned and pinned not in ("latest", "edge"):
+        return "pinned"
+    if not configured():
+        return "none"
+    try:
+        dest, own = where_is(URL)
+    except OSError:
+        return "away"
+    return "present" if beside(dest, own) else "away"
 
 
 def ask(timeout: float = 600.0) -> tuple:

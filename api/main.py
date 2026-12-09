@@ -761,6 +761,7 @@ async def _startup():
     asyncio.create_task(_course_catalogue_worker())
     asyncio.create_task(_archive_arr_worker())
     asyncio.create_task(_update_check_worker())
+    asyncio.create_task(_updater_presence_worker())
     asyncio.create_task(_packs_heal())
     _DEBRID_TASK = asyncio.create_task(debrid_runner.run(db_pool, '/downloads'))
     asyncio.create_task(_debrid_library_worker())
@@ -2443,6 +2444,23 @@ async def _update_check_worker():
         except Exception as e:
             log.info("[update] could not ask %s which version is current: %s", UPDATE_REGISTRY_URL, e)
             await asyncio.sleep(version_poll.RETRY + random.uniform(0, 600))
+
+
+async def _updater_presence_worker():
+    """Keeps one word about this install's updater where the crawler finds it (config key
+    'updater_state'): the crawler adds it to what it reports, so the registry can tell why
+    installs stay behind. The api writes it because only the api knows the updater."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            state = await asyncio.to_thread(updater.presence, _PINNED_TAG)
+            async with db_pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO config (key, value) VALUES ('updater_state', $1)
+                       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()""", state)
+        except Exception as e:
+            log.info("[update] the updater's state was not recorded: %s", type(e).__name__)
+        await asyncio.sleep(3600)
 
 
 def _update_state(rows: dict, now: float) -> dict:

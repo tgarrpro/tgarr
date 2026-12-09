@@ -38,4 +38,12 @@ import importlib
 importlib.reload(U)
 U.URL, U.TOKEN = "http://no-such-host.invalid:8080", "t"
 ok(U.ask(timeout=5)[0] == "away", "a name that stands for nothing: not running")
+U.URL, U.TOKEN = "", ""
+ok(U.presence("0.5.19") == "pinned" and U.presence("") == "none" and U.presence("latest") == "none", "held at a version; no updater in the compose file")
+U.URL, U.TOKEN = "http://127.0.0.1:9", "t"
+ok(U.presence() == "away", "a name that stands for nothing beside this container: the updater is not running")
+U.URL = "http://no-such-updater.invalid:8080"
+ok(U.presence() == "away", "a name that stands for nothing at all")
+U.where_is = lambda url: ("172.21.0.6", "172.21.0.5")
+ok(U.presence() == "present" and U.presence("edge") == "present" and all(U.presence(p) in U.STATES for p in ("", "1.2.3")), "the updater beside this container")
 print(f"test_updater: {n} checks passed")
