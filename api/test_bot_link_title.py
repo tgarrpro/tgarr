@@ -44,4 +44,13 @@ class Tests(unittest.TestCase):
   if other.exists(): self.assertEqual(other.read_bytes(),(here/'bot_link_title.py').read_bytes())
 
 
+class Edition(unittest.TestCase):
+    def test_two_spoken_versions_of_one_series_are_two_sets(self):
+        self.assertEqual(t.edition('大时代(粤语) 9'),('大时代',1,'YUE'))
+        self.assertEqual(t.edition('大时代 93'),('大时代',1,None))
+        self.assertNotEqual(t.edition('大时代(粤语) 9'),t.edition('大时代 9'))
+        self.assertEqual(t.edition('大时代(粤语) 9'),t.edition('大时代（粵語） 40'))
+        self.assertIsNone(t.edition('大时代'))
+
+
 if __name__=='__main__': unittest.main()

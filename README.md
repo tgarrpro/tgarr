@@ -114,6 +114,8 @@ Since 0.5.20, tgarr can act as a qBittorrent-compatible **download client** for 
 
 Debrid does not supply search results. Keep or configure a torrent indexer separately in Sonarr/Radarr; it can be Jackett/Torznab or another indexer that you already use. There is no need to paste releases into tgarr manually. Setup details: [Debrid downloads with Sonarr and Radarr](docs/integration/debrid.md). Existing Newznab and SABnzbd-compatible integrations for Telegram, Usenet and the Internet Archive are unchanged.
 
+**Optional: tgarr's own line to Sonarr and Radarr.** Under Settings → Sonarr and Radarr you can give tgarr their address and API key. tgarr then knows how many episodes a series has, and stops offering a bot's set of links that is cut into a different number of parts as episodes of that series. It also takes a Debrid download that the provider gave up out of their queue as failed - Sonarr and Radarr show such a download as a warning only and never fail it themselves - so that they look for another release if they are set to redownload failed downloads. Without a key nothing is asked of them.
+
 **On a computer of your own** (new in 0.5.11) - download one file from the [latest release](https://github.com/tgarrpro/tgarr/releases/latest) and double-click it:
 
 | | |
