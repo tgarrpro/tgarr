@@ -136,7 +136,10 @@ class TorBox:
                 links.append('https://api.torbox.app/_tgarr/'+ident+'/'+raw_id+'/'+str(size))
         progress=row.get('progress')                     # 0..1 of TorBox's own download
         progress=round(progress*100,3) if type(progress) in (int,float) and 0<=progress<=1 else None
-        return {'id':ident,'hash':expected_hash,'status':'downloaded' if finished else 'downloading',
+        # "failed (processing)": TorBox got the whole torrent and then could not make its files. It says
+        # so in words, stays like that, and keeps the download slot; it is not a download in progress.
+        failed=not finished and str(row.get('download_state') or '').strip().lower().startswith('failed')
+        return {'id':ident,'hash':expected_hash,'status':'downloaded' if finished else 'error' if failed else 'downloading',
                 'filename':row.get('name'),'files':files,'links':links,'progress':progress,
                 # what TorBox says the whole download weighs, and whether it calls it stalled
                 'size':row.get('size'),'stalled':str(row.get('download_state') or '').lower().startswith('stalled')}

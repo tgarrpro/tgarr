@@ -115,7 +115,16 @@ async def poll_once(pool,provider,binding=None):
                 size=manifest['size'] or sum(f['size'] for f in files if f['selected']) or sum(f['size'] for f in files)
                 await debrid_jobs.note_progress(conn,info_hash,provider_id,manifest['progress'],
                                                 size if 0<size<2**63 else None,manifest['stalled'])
-        if state in ('magnet_error','error','virus','dead'): return await finish('failed')
+        if state in ('magnet_error','error','virus','dead'):
+            # what failed at the provider holds a download slot there until it is taken off; adding the
+            # job again starts a new one at the provider and never uses this one
+            remove=getattr(provider,'remove',None)
+            if remove is not None:
+                try: await remove(provider_id)
+                except Exception: pass
+            log.warning('[debrid] %s: the provider says this download failed (%s); given up and taken off the '
+                        'provider so its slot is free - add it again to retry, or add another release',info_hash[:8],state)
+            return await finish('failed')
         if state=='waiting_files_selection':
             if not files: return await finish('waiting',300)
             total=sum(f['size'] for f in files)
