@@ -62,6 +62,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
   got=debrid_manifest.parse_info(info,'5',h)
   self.assertEqual((got['progress'],got['size'],got['stalled']),(47.86,2000,True))
 
+ async def test_a_download_torbox_calls_failed_is_not_one_in_progress(self):
+  h='a'*40
+  row={'id':5,'hash':h,'name':'x','download_finished':True,'download_present':False,'progress':1,'size':2000,
+       'download_state':'failed (processing)','files':None}
+  replies=[{'success':True,'data':row},{'success':True,'data':dict(row,download_state='downloading',download_finished=False,progress=0.5)},
+           {'success':True,'data':dict(row,download_state='uploading')}]
+  client=tb.TorBox('token-secret',lambda req,timeout: Response(replies.pop(0)))
+  got=debrid_manifest.parse_info(await client.info('5',h),'5',h)
+  self.assertEqual((got['status'],got['files']),('error',[]))
+  self.assertEqual((await client.info('5',h))['status'],'downloading')
+  self.assertEqual((await client.info('5',h))['status'],'downloading')     # finished but not yet present: still on its way
+
  async def test_queue_list_and_stated_limits(self):
   h='a'*40; requests=[]
   replies=[{'success':True,'data':[{'id':31,'hash':h.upper(),'name':'x','type':'torrent'},{'id':32,'hash':'not a hash'}]},

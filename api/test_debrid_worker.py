@@ -112,6 +112,21 @@ class Tests(unittest.IsolatedAsyncioTestCase):
    self.assertEqual(finish.await_args.args[3:],('ready',None,100,None))
    self.assertEqual(provider.select_files.await_count,1)
 
+ async def test_what_the_provider_calls_failed_is_given_up_and_taken_off_the_provider(self):
+  h='c'*40; provider=type('Provider',(),{})()
+  provider.info=AsyncMock(return_value={'id':'ABC','hash':h,'status':'error','files':[],'links':[],'progress':100.0})
+  provider.remove=AsyncMock()
+  with patch.object(worker.debrid_jobs,'claim_poll',AsyncMock(return_value={'info_hash':h,'provider_id':'ABC'})), \
+       patch.object(worker.debrid_jobs,'note_progress',AsyncMock()) as noted, \
+       patch.object(worker.debrid_jobs,'poll_outcome',AsyncMock(return_value='failed')) as finish:
+   self.assertEqual(await worker.poll_once(Pool(),provider),'failed')
+   provider.remove.assert_awaited_once_with('ABC'); noted.assert_not_awaited()
+   self.assertEqual(finish.await_args.args[3:],('failed',None,None,None))
+   provider.remove=AsyncMock(side_effect=RuntimeError('provider away'))    # the job is given up all the same
+   self.assertEqual(await worker.poll_once(Pool(),provider),'failed')
+   del provider.remove                                                     # a provider that cannot remove
+   self.assertEqual(await worker.poll_once(Pool(),provider),'failed')
+
  async def test_selection_timeout_rechecks_info_before_retry(self):
   h='b'*40; provider=type('Provider',(),{})()
   provider.info=AsyncMock(return_value={'id':'ABC','hash':h,'status':'waiting_files_selection',
