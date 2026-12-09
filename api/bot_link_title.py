@@ -82,6 +82,13 @@ def language(title):
     return read[1] if read else None
 
 
+def edition(title):
+    """(name, season, spoken version) of the set an episode's link belongs to, else None. A bot
+    may hold one series twice - "大时代(粤语) 9" and "大时代 9" are episodes of two sets."""
+    read=_episode(title)
+    return (key(read[0]['series']),read[0]['season'],read[1]) if read else None
+
+
 def film(title):
     """The name of a link that is named as one whole work and not as an episode, else None."""
     if not isinstance(title,str) or len(title)>300 or parse(title): return None

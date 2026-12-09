@@ -599,6 +599,7 @@ import debrid_admin
 import debrid_config
 import debrid_downloads
 import debrid_jobs
+import arr_link
 import debrid_qbit
 import debrid_runner
 
@@ -720,6 +721,7 @@ async def _startup():
         import bot_target_queue
         await bot_target_queue.ensure_schema(conn)
         await debrid_jobs.ensure_schema(conn)
+        await arr_link.ensure_schema(conn)
         import usenet_outbox
         import central_download_budget
         await usenet_outbox.ensure_schema(conn)
@@ -748,6 +750,7 @@ async def _startup():
     asyncio.create_task(_stats_snapshot_worker())
     asyncio.create_task(_ebook_queue_restore())
     asyncio.create_task(_arr_alias_sync_worker())
+    asyncio.create_task(_debrid_failed_to_arr_worker())
     asyncio.create_task(_usenet_scan_worker())
     asyncio.create_task(_usenet_index_worker())
     asyncio.create_task(_private_keep_worker())
@@ -7856,13 +7859,13 @@ async def api_internal_arr_scan(payload: dict):
     if not path:
         return JSONResponse({"status": "error", "message": "path required"},
                           status_code=400)
+    async with db_pool.acquire() as conn:
+        _arr = await arr_link.load(conn)
     if kind == "movie":
-        url = os.environ.get("RADARR_URL", "")
-        key = os.environ.get("RADARR_API_KEY", "")
+        url, key = _arr["radarr"]["url"], _arr["radarr"]["key"]
         cmd = "DownloadedMoviesScan"
     else:
-        url = os.environ.get("SONARR_URL", "")
-        key = os.environ.get("SONARR_API_KEY", "")
+        url, key = _arr["sonarr"]["url"], _arr["sonarr"]["key"]
         cmd = "DownloadedEpisodesScan"
     if not (url and key):
         return JSONResponse({"status": "skipped", "reason": "no key"},
@@ -18293,6 +18296,12 @@ function pkSave(){{ fetch("/api/settings/private_keep_days", {{method: "POST", h
     <div class="right"><a class="btn" href="/settings/debrid">{_t("Set up")}</a></div>
   </div>
   <div class="dl-item">
+    <div class="icon">&#128279;</div>
+    <div class="info"><div class="name">{_t("Sonarr and Radarr")}</div>
+      <div class="meta">{_t("Ask Sonarr and Radarr how many episodes a series has, and tell them when a Debrid download failed.")}</div></div>
+    <div class="right"><a class="btn" href="/settings/arr">{_t("Set up")}</a></div>
+  </div>
+  <div class="dl-item">
     <div class="icon">📰</div>
     <div class="info">
       <div class="name">Usenet</div>
@@ -18723,19 +18732,148 @@ async def _alias_names_from_metadata(series: list) -> int:
     return added
 
 
+_ARR_SYNC_NOW = asyncio.Event()
+
+
+async def _debrid_failed_to_arr_worker():
+    """Sonarr and Radarr show a Debrid download that failed as a warning and leave it in the
+    queue: they never fail a qBittorrent download by themselves. When their address and key
+    are saved, a download that failed within the last day is taken out of their queue as
+    failed, once; what they do next (look for another release, or not) is their own setting."""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            async with db_pool.acquire() as conn:
+                links = {name: link for name, link in (await arr_link.load(conn)).items() if link["key"]}
+                jobs = await conn.fetch(
+                    """SELECT info_hash FROM debrid_jobs WHERE state='failed' AND arr_told_at IS NULL
+                       AND updated_at > now() - interval '1 day' ORDER BY updated_at LIMIT 20""") if links else []
+            for job in jobs:
+                told = 0
+                try:
+                    for link in links.values():
+                        told += await asyncio.to_thread(arr_link.fail, link["url"], link["key"], job["info_hash"])
+                except Exception as error:
+                    log.info("[debrid] %s: Sonarr or Radarr was not told it failed (%s); asked again later",
+                             job["info_hash"][:8], arr_link.why(error))
+                    continue
+                async with db_pool.acquire() as conn:
+                    await conn.execute("UPDATE debrid_jobs SET arr_told_at=now() WHERE info_hash=$1", job["info_hash"])
+                if told:
+                    log.info("[debrid] %s: taken out of the Sonarr or Radarr queue as failed", job["info_hash"][:8])
+        except Exception as error:
+            log.info("[debrid] failed downloads were not reported to Sonarr or Radarr: %s", type(error).__name__)
+        await asyncio.sleep(60)
+
+
+@app.post("/api/settings/arr")
+async def settings_arr(request: Request):
+    """Save the address and key of Sonarr and Radarr. A key is saved only when the app answers
+    with it. Answers {"status": "error", "app", "why"} with why one of address, key,
+    unreachable, refused, foreign."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return JSONResponse({"status": "error", "why": "form"}, status_code=400)
+    async with db_pool.acquire() as conn:
+        current = await arr_link.load(conn)
+    save = {}
+    for name in arr_link.APPS:
+        item = data.get(name)
+        if not isinstance(item, dict):
+            continue
+        url_in = item.get("url") if isinstance(item.get("url"), str) else ""
+        key_in = item.get("key") if isinstance(item.get("key"), str) else ""
+        url = arr_link.clean_url(url_in) if url_in.strip() else arr_link.DEFAULT_URL[name]
+        if not url:
+            return JSONResponse({"status": "error", "app": name, "why": "address"}, status_code=400)
+        key = "" if item.get("clear") is True else (arr_link.clean_key(key_in) if key_in.strip() else current[name]["key"])
+        if key_in.strip() and item.get("clear") is not True and not key:
+            return JSONResponse({"status": "error", "app": name, "why": "key"}, status_code=400)
+        if key:
+            try:
+                await asyncio.to_thread(arr_link.status, url, key)
+            except Exception as error:
+                why = {"the API key was refused": "refused", "the answer was not from Sonarr or Radarr": "foreign"}.get(arr_link.why(error), "unreachable")
+                return JSONResponse({"status": "error", "app": name, "why": why}, status_code=400)
+        save[name] = (url, key)
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            for name, (url, key) in save.items():
+                for field, value in (("url", url), ("key", key)):
+                    if value:
+                        await conn.execute("""INSERT INTO config (key, value) VALUES ($1, $2)
+                            ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()""", f"arr_{name}_{field}", value)
+                    else:
+                        await conn.execute("DELETE FROM config WHERE key = $1", f"arr_{name}_{field}")
+    _ARR_SYNC_NOW.set()
+    return {"status": "ok"}
+
+
+@app.get("/settings/arr", response_class=HTMLResponse)
+async def page_settings_arr(request: Request):
+    async with db_pool.acquire() as conn:
+        current = await arr_link.load(conn)
+    cards = []
+    for name, label in (("sonarr", "Sonarr"), ("radarr", "Radarr")):
+        link = current[name]
+        state = f'<span class="pill {"ok" if link["key"] else "muted"}">{_t("Connected") if link["key"] else _t("Not connected")}</span>'
+        clear = (f'<label class="ar-clear"><input type="checkbox" class="ar-clear-key"/> {_t("Clear the saved key")}</label>' if link["key"] else "")
+        cards.append(f'''<div class="ar-app" data-app="{name}"><strong>{label}</strong> {state}
+<label>{_t("Address")}<input class="ar-url" autocomplete="off" value="{html.escape(link["url"], quote=True)}"/></label>
+<label>{_t("API key")}<input class="ar-key" type="password" autocomplete="new-password"
+ placeholder="{_t("Leave blank to keep the saved key") if link["key"] else _t("Paste the API key")}"/></label>{clear}</div>''')
+    body = f'''<style>
+.ar-box{{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:20px}}
+.ar-apps{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:14px 0 20px}}
+.ar-app{{display:flex;flex-direction:column;gap:10px;min-width:0;padding:14px;border:1px solid var(--border);border-radius:10px}}
+.ar-app label{{display:flex;flex-direction:column;gap:6px;min-width:0;color:var(--muted)}}
+.ar-app input:not([type=checkbox]){{box-sizing:border-box;width:100%;min-width:0;height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--fg);font:inherit}}
+.ar-app input:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}
+.ar-app .ar-clear{{flex-direction:row;align-items:center;gap:9px;cursor:pointer;font-size:13px}}
+.ar-clear input{{width:16px;height:16px;flex:none;accent-color:var(--accent)}}
+</style>
+<div class="ar-box"><h3>{_t("Sonarr and Radarr")}</h3>
+<p>{_t("Optional. Sonarr and Radarr already reach tgarr as an indexer and a download client. With their address and API key, tgarr can also ask them two things:")}</p>
+<ul><li>{_t("How many episodes a series has. A bot's set of links that runs past the last episode is cut differently, and is no longer offered as episodes of that series.")}</li>
+<li>{_t("When a Debrid provider gives a download up, tgarr takes it out of their queue as failed. Sonarr or Radarr then looks for another release, if it is set to redownload failed downloads.")}</li></ul>
+<div class="ar-apps">{"".join(cards)}</div>
+<button class="btn" onclick="arSave()">{_t("Save")}</button>
+<span id="arMsg" role="status" style="margin-left:10px;color:var(--muted)"></span>
+<p style="color:var(--muted)">{_t("The API key is in Sonarr and Radarr under Settings, General.")}</p></div>
+<script>
+const AR_WHY={{address:"{_tj("That address is not one tgarr can use. It starts with http:// or https://.")}",key:"{_tj("That does not look like an API key.")}",
+ unreachable:"{_tj("It could not be reached at this address.")}",refused:"{_tj("The API key was refused.")}",foreign:"{_tj("The answer did not come from Sonarr or Radarr.")}"}};
+async function arSave(){{
+ const msg=document.getElementById('arMsg'); msg.textContent=''; const data={{}};
+ document.querySelectorAll('.ar-app').forEach(card=>{{const clear=card.querySelector('.ar-clear-key');
+  data[card.dataset.app]={{url:card.querySelector('.ar-url').value,key:card.querySelector('.ar-key').value,clear:!!(clear&&clear.checked)}};}});
+ try{{const r=await fetch('/api/settings/arr',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(data)}});
+  if(r.ok){{location.reload();return;}}
+  const j=await r.json(); const name=j.app?j.app.charAt(0).toUpperCase()+j.app.slice(1)+': ':'';
+  msg.textContent=name+(AR_WHY[j.why]||"{_tj("Could not save.")}");
+ }}catch(e){{msg.textContent="{_tj("Could not save.")}";}}
+}}
+</script>'''
+    return HTMLResponse(_layout(_t("Sonarr and Radarr"), "/settings", body, page_title=_t("Sonarr and Radarr"), top_actions_html=""),
+                        headers={"Cache-Control": "no-store"})
+
+
 async def _arr_alias_sync_worker():
     """Pull Sonarr+Radarr series + alternateTitles, UPSERT into series_aliases.
     Runs hourly. Endpoints + keys from env. Failures non-fatal — manual
     aliases (source='manual') always remain in DB.
     """
     await asyncio.sleep(60)  # let startup settle
-    SONARR_URL = os.environ.get("SONARR_URL", "http://host.docker.internal:8989")
-    SONARR_KEY = os.environ.get("SONARR_API_KEY", "")
-    RADARR_URL = os.environ.get("RADARR_URL", "http://host.docker.internal:7878")
-    RADARR_KEY = os.environ.get("RADARR_API_KEY", "")
     while True:
         try:
             inserted = 0
+            async with db_pool.acquire() as conn:
+                _arr = await arr_link.load(conn)
+            SONARR_URL, SONARR_KEY = _arr["sonarr"]["url"], _arr["sonarr"]["key"]
+            RADARR_URL, RADARR_KEY = _arr["radarr"]["url"], _arr["radarr"]["key"]
             for app_name, url, key, endpoint, kind in (
                 ("sonarr", SONARR_URL, SONARR_KEY, "series", "tv"),
                 ("radarr", RADARR_URL, RADARR_KEY, "movie", "movie"),
@@ -18755,6 +18893,15 @@ async def _arr_alias_sync_worker():
                         return []
                 items = await asyncio.to_thread(_fetch)
                 if kind == "tv" and items:
+                    try:
+                        totals = arr_link.episode_totals(items)
+                        if totals:
+                            async with db_pool.acquire() as conn:
+                                await conn.executemany(
+                                    """INSERT INTO series_episode_totals (tvdb_id, title_key, episodes) VALUES ($1, $2, $3)
+                                       ON CONFLICT (tvdb_id) DO UPDATE SET title_key = $2, episodes = $3, updated_at = NOW()""", totals)
+                    except Exception as e:
+                        logging.getLogger("tgarr.alias").warning("episode totals: %s", type(e).__name__)
                     try:
                         n_meta = await _alias_names_from_metadata(items)
                         if n_meta:
@@ -18800,7 +18947,11 @@ async def _arr_alias_sync_worker():
                     "synced %d aliases from arr APIs", inserted)
         except Exception as e:
             logging.getLogger("tgarr.alias").warning("sync loop error: %s", e)
-        await asyncio.sleep(3600)
+        _ARR_SYNC_NOW.clear()
+        try:
+            await asyncio.wait_for(_ARR_SYNC_NOW.wait(), 3600)      # (set when the connection is saved in Settings)
+        except asyncio.TimeoutError:
+            pass
 
 
 def _item_xml(r, base_url: str, apikey: str, my_dc=None) -> str:
@@ -18832,6 +18983,34 @@ def _item_xml(r, base_url: str, apikey: str, my_dc=None) -> str:
         f"      <newznab:attr name=\"guid\" value=\"{guid}\"/>\n"
         f"    </item>"
     )
+
+
+async def _bot_sets_cut_like_the_series(rows,q):
+    """A bot may hold a series a second time, cut into another number of parts: 大时代 has 40
+    episodes, and one bot lists "大时代(粤语)" 1-40 beside a bare "大时代" 1-100. Number 9 of the
+    hundred is not episode 9. When Sonarr has told how many episodes the series has (Settings ->
+    Sonarr and Radarr), a set that runs past the last episode is not offered as its episodes."""
+    async with db_pool.acquire() as conn:
+        total=await conn.fetchval('SELECT max(episodes) FROM series_episode_totals WHERE title_key=$1',arr_link.title_key(q))
+        if not total: return rows
+        sets={}
+        for r in rows:
+            if r['_is_bot'] and (named:=bot_link_title.parse(r['name'] or '')): sets.setdefault(r['_bot_id'],set()).add(named['series'])
+        highest={}
+        for bot,names in sets.items():
+            for known in await conn.fetch(
+                    "SELECT DISTINCT source_title FROM bot_media_requests WHERE account_id=$1 AND bot_id=$2 AND release_category='tv' "
+                    "AND EXISTS(SELECT 1 FROM unnest($3::text[]) head WHERE starts_with(source_title,head)) LIMIT 5000",
+                    _me_id() or 0,bot,sorted(names)):
+                edition=bot_link_title.edition(known['source_title'])
+                if edition:
+                    number=bot_link_title.parse(known['source_title'])['episode']
+                    highest[(bot,edition)]=max(highest.get((bot,edition),0),number)
+    kept=[r for r in rows if not r['_is_bot'] or not arr_link.outnumbered(
+        total,highest.get((r['_bot_id'],bot_link_title.edition(r['name'] or ''))))]
+    if len(kept)<len(rows):
+        log.info('[bot-sets] %d links left out: their set runs past the %d episodes of the series',len(rows)-len(kept),total)
+    return kept
 
 
 def _bot_offered_title(r):
@@ -19093,14 +19272,14 @@ async def newznab_api(
         bot_where.append("COALESCE(bb.audience,'sfw') NOT IN ('nsfw','blocked_csam') AND br.source_audience<>'nsfw'")
         bot_where.append(f"br.source_title !~* ${n} AND COALESCE(br.file_name,'') !~* ${n} AND bb.username !~* ${n} AND bb.title !~* ${n}")
     channel_sql=(f"SELECT r.id,r.guid::text AS guid,r.name,r.category,r.season,r.episode,r.quality,r.source,r.codec,"
-                 f"r.size_bytes,r.posted_at,r.movie_year,m.file_dc,false AS _is_bot,NULL::text AS _bot_safety "
+                 f"r.size_bytes,r.posted_at,r.movie_year,m.file_dc,false AS _is_bot,NULL::text AS _bot_safety,NULL::bigint AS _bot_id "
                  f"FROM releases r LEFT JOIN messages m ON m.id=r.primary_msg_id "
                  f"LEFT JOIN channels c ON c.id=m.channel_id WHERE {' AND '.join(where_parts)}")
     bot_sql=("SELECT br.id,br.release_guid AS guid,br.source_title AS name,br.release_category AS category,"
              "br.release_season AS season,br.release_episode AS episode,br.release_quality AS quality,"
              "NULL::text AS source,NULL::text AS codec,br.file_size AS size_bytes,COALESCE(br.media_verified_at,br.created_at) AS posted_at,"
              "br.release_year AS movie_year,NULL::integer AS file_dc,true AS _is_bot,"
-             "concat_ws(' ',br.source_title,br.file_name,bb.username,bb.title) AS _bot_safety "
+             "concat_ws(' ',br.source_title,br.file_name,bb.username,bb.title) AS _bot_safety,br.bot_id::bigint AS _bot_id "
              "FROM bot_media_requests br JOIN bot_index_bots bb ON bb.bot_id=br.bot_id "
              "JOIN bot_index_subscriptions sub ON sub.bot_id=br.bot_id AND sub.account_id=br.account_id "
              "WHERE "+' AND '.join(bot_where))
@@ -19119,6 +19298,9 @@ async def newznab_api(
         total = len(rows)
         rows = rows[max(0, offset):max(0, offset) + limit_val]
     rows=[r for r in rows if not r['_is_bot'] or not CSAM_RX.search(r['_bot_safety'] or '')]
+    if q and t=='tvsearch' and any(r['_is_bot'] for r in rows):
+        try: rows=await _bot_sets_cut_like_the_series(rows,q)
+        except Exception as error: log.info('[bot-sets] not compared with the series: %s',type(error).__name__)
     if q and t in ('tvsearch','movie') and max(0,offset)==0 and _me_id():
         # A cached hit must not prevent discovery of the remaining pages.
         # Results stay local and become visible only after verification.

@@ -36,6 +36,8 @@ ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS awaiting_choice BOOLEAN NOT NUL
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS in_library BOOLEAN NOT NULL DEFAULT false;
 -- the chosen files that are already on the disk, when more of a finished pack are asked for
 ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS fetched JSONB;
+-- when Sonarr and Radarr were told that a failed download failed (arr_link.py)
+ALTER TABLE debrid_jobs ADD COLUMN IF NOT EXISTS arr_told_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS debrid_jobs_pending ON debrid_jobs(created_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS debrid_categories (
  name TEXT PRIMARY KEY CHECK(length(name) BETWEEN 1 AND 100),created_at TIMESTAMPTZ NOT NULL DEFAULT now()
